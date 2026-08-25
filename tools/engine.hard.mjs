@@ -59,6 +59,24 @@ const CASES = [
         expected: { 1: 0, 7: 0, 12: 0, 14: 0, 49: 0, 50: 0,
             56: 0, 65: 0, 84: 0, 85: 0, 88: 0, 112: 1 },
     },
+    {
+        // B&B eligibility boundary: the parent has 70 cells (above the 64-cell
+        // gate). The 8-cell root DF leaves a 62-cell child inside the gate and
+        // takes the B&B probe first; the 2-cell root LB leaves 68 cells and
+        // goes straight to the value memo. Child remaining decides, exactly
+        // as in the live worker; a parent inside the gate with a child
+        // outside cannot exist. Corpus seed 1030, 70 cells along its
+        // reference clearing line.
+        id: "boundary-70",
+        seed: 1030,
+        depth: 0,
+        columns: [
+            "4114412", "12444", "4", "4425244", "1351444425", "3142443",
+            "434", "54445", "424434", "1344", "452414", "244144252",
+        ],
+        baseline: { timeoutMs: 300_000, proven: 7, roots: 7 },
+        expected: { 1: 0, 3: 0, 24: 0, 41: 8, 62: 0, 125: 0, 133: 2 },
+    },
 ];
 
 const selected = caseName === "all" ? CASES : CASES.filter((item) => item.id === caseName);
@@ -171,7 +189,9 @@ async function prove(spec) {
 
         // The 2M threshold probe is productive on compact endgames, but the
         // collected 78/86-cell tails showed it was pure discarded work there.
-        if (initial.remaining <= boundTryRemaining) {
+        // Eligibility uses the child's remaining cells (parent minus the root
+        // group), exactly like the live worker's ladder gate.
+        if (initial.remaining - original.size <= boundTryRemaining) {
             method = "branch-bound";
             engine.eng.exactBeginChild(original.k, 2_000_000);
             value = -1;

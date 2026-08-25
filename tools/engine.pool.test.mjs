@@ -12,7 +12,8 @@ import {
 import assert from "node:assert/strict";
 
 // Resource policy: one phone lane, two on a constrained notebook, and up to
-// sixteen lanes using one 178 MiB primary plus compact 46 MiB satellites.
+// sixteen lanes using one 157 MiB primary plus compact 93 MiB satellites
+// (a 4 GiB device budgets 10 % ≈ 410 MiB: the primary plus two satellites).
 assert.equal(selectLaneCount({ hardwareConcurrency: 6, deviceMemory: 8, mobile: true }), 1);
 assert.equal(selectLaneCount({ hardwareConcurrency: 8, deviceMemory: 8, mobile: false }), 2);
 assert.equal(selectLaneCount({ hardwareConcurrency: 10, deviceMemory: 8, mobile: false }), 3);
@@ -20,7 +21,7 @@ assert.equal(selectLaneCount({ hardwareConcurrency: 16, deviceMemory: 8, mobile:
 assert.equal(selectLaneCount({ hardwareConcurrency: 20, deviceMemory: 8, mobile: false }), 8);
 assert.equal(selectLaneCount({ hardwareConcurrency: 24, deviceMemory: 8, mobile: false }), 8);
 assert.equal(selectLaneCount({ hardwareConcurrency: 32, deviceMemory: 8, mobile: false }), 16);
-assert.equal(selectLaneCount({ hardwareConcurrency: 32, deviceMemory: 4, mobile: false }), 6);
+assert.equal(selectLaneCount({ hardwareConcurrency: 32, deviceMemory: 4, mobile: false }), 3);
 assert.equal(selectLaneCount({ hardwareConcurrency: 32, deviceMemory: 2, mobile: false }), 1);
 assert.equal(selectLaneCount({ hardwareConcurrency: 32, deviceMemory: 8, mobile: false },
     { maxLanes: 3 }), 3);
@@ -287,9 +288,10 @@ assert.ok(FakeWorker.instances.every((worker) => worker.messages.some((message) 
     message.type === "threshold-root-bound" && message.rootCell === 1 && message.lower === 1)));
 const roundOne = FakeWorker.instances[0].messages.find((message) =>
     message.type === "threshold-frontier" && message.round === 1);
+// every task of root 0 is owned by root 0's lane, not spread by task index
 assert.deepEqual(roundOne.tasks, [
-    { rootCell: 0, prefix: [10] },
-    { rootCell: 0, prefix: [20] },
+    { rootCell: 0, prefix: [10], lane: 0 },
+    { rootCell: 0, prefix: [20], lane: 0 },
 ]);
 const miss = (lane, prefix) => FakeWorker.instances[lane].emit({
     type: "threshold-prefix-miss",
@@ -304,7 +306,7 @@ miss(0, [10]);
 miss(0, [10]); // duplicate is idempotent
 assert.equal(FakeWorker.instances[0].messages.filter((message) =>
     message.type === "threshold-root-bound" && message.rootCell === 0).length, 0);
-miss(1, [20]);
+miss(0, [20]);
 assert.ok(FakeWorker.instances.every((worker) => worker.messages.some((message) =>
     message.type === "threshold-root-bound" && message.rootCell === 0 && message.lower === 1)));
 assert.ok(FakeWorker.instances.every((worker) => worker.messages.some((message) =>
@@ -318,7 +320,7 @@ assert.deepEqual(thresholdEmitted.at(-1).moves.map(({ score, lower, exact }) =>
 ]);
 const boundMessages = FakeWorker.instances[0].messages.filter((message) =>
     message.type === "threshold-root-bound").length;
-miss(1, [20]); // stale completed-plan traffic is ignored
+miss(0, [20]); // stale completed-plan traffic is ignored
 assert.equal(FakeWorker.instances[0].messages.filter((message) =>
     message.type === "threshold-root-bound").length, boundMessages);
 thresholdPool.terminate();
@@ -355,7 +357,7 @@ aliasSplit(0, 0, 10, sharedState);
 aliasSplit(1, 1, 20, sharedState.slice());
 const aliasRound = FakeWorker.instances[0].messages.find((message) =>
     message.type === "threshold-frontier" && message.round === 1);
-assert.deepEqual(aliasRound.tasks, [{ rootCell: 0, prefix: [10] }]);
+assert.deepEqual(aliasRound.tasks, [{ rootCell: 0, prefix: [10], lane: 0 }]);
 FakeWorker.instances[0].emit({
     type: "threshold-prefix-miss",
     id: 7,
@@ -375,6 +377,32 @@ assert.deepEqual(aliasEmitted.at(-1).moves.map(({ lower, exact }) => ({ lower, e
     { lower: 1, exact: true },
 ]);
 aliasPool.terminate();
+
+// An outcome from a lane that does not own the task is a protocol error: the
+// plan is abandoned and blacklisted, never partially credited.
+FakeWorker.instances = [];
+const ownerPool = new EngineWorkerPool("https://example.test/worker.js", {
+    Worker: FakeWorker,
+    laneCount: 2,
+    mergeIntervalMs: 0,
+});
+const ownerEmitted = [];
+ownerPool.onmessage = (event) => ownerEmitted.push(event.data);
+ownerPool.postMessage({ type: "analyze", id: 7, board: new Uint8Array(144) });
+FakeWorker.instances[0].emit({ ...laneResult(0, thresholdMoves), remaining: 84 });
+FakeWorker.instances[1].emit({ ...laneResult(1, thresholdMoves), remaining: 84 });
+const ownerPlan = FakeWorker.instances[0].messages.find((message) => message.type === "threshold-plan");
+const ownerFrontier = FakeWorker.instances[0].messages.find((message) => message.type === "threshold-frontier");
+assert.deepEqual(ownerFrontier.tasks.map((task) => task.lane), [0, 1]);
+FakeWorker.instances[1].emit({
+    type: "threshold-prefix-miss", id: 7, epoch: ownerPlan.epoch, target: 0, round: 0,
+    rootCell: 0, prefix: [],
+});
+assert.ok(ownerEmitted.some((message) => message.type === "error" &&
+    /does not own threshold task/.test(message.message)));
+assert.ok(FakeWorker.instances.every((worker) => worker.messages.some((message) =>
+    message.type === "threshold-cancel" && message.epoch === ownerPlan.epoch)));
+ownerPool.terminate();
 
 // A CPU-only peer that has exhausted its search must release lane zero from
 // an otherwise unbounded GPU caretaker loop. This is a control message only;
@@ -654,6 +682,91 @@ fallbackPool.terminate();
     assert.ok(!FakeWorker.instances[0].messages.some(
         (message) => message.type === "stop"));
     freePool.terminate();
+}
+
+
+// Proof-edge channel and pre-limiter observer (BENCHMARKS.md, proof-edge-v1):
+// an edge result merges at once, every merge reaches onMergedResult with its
+// identity, sequence and pool clock before the UI limiter, only a new
+// milestone (first proven zero, first all-moves proof) or a terminal snapshot
+// bypasses the coalesced UI emission, and a terminal board is exact by itself.
+{
+    FakeWorker.instances = [];
+    const edgePool = new EngineWorkerPool("https://example.test/worker.js", {
+        Worker: FakeWorker,
+        laneCount: 2,
+        mergeIntervalMs: 10_000, // nothing reaches the UI unless it bypasses the limiter
+    });
+    const observed = [];
+    const uiEmitted = [];
+    edgePool.onMergedResult = (merged) => observed.push(merged);
+    edgePool.onmessage = (event) => {
+        if (event.data.type === "result") uiEmitted.push(event.data);
+    };
+    edgePool.postMessage({ type: "analyze", id: 7, board: new Uint8Array(144).fill(1) });
+    FakeWorker.instances[0].emit(laneResult(0, [move(0, 5, 0), move(1, 4, 1)]));
+    assert.equal(observed.length, 1); // the first result of an analysis is never delayed
+    assert.equal(uiEmitted.length, 1);
+    assert.deepEqual([observed[0].workerGeneration, observed[0].analysisId, observed[0].sequence],
+        [1, 7, 1]);
+    assert.ok(observed[0].elapsedMs >= 0);
+    FakeWorker.instances[1].emit(laneResult(1, [move(0, 3, 2), move(1, 4, 1)])); // no edge: coalesced
+    assert.equal(observed.length, 1);
+    FakeWorker.instances[1].emit({ ...laneResult(1, [move(0, 3, 2), move(1, 4, 3)]), edge: true });
+    assert.equal(observed.length, 2); // edge: merged immediately for the observer
+    assert.equal(observed[1].sequence, 2);
+    assert.equal(observed[1].moves.find((m) => m.cell === 1).lower, 3);
+    assert.equal(uiEmitted.length, 1); // but no milestone: the UI keeps its cadence
+    // cross-lane exactness: lane 0 supplies the score, lane 1 the lower bound
+    FakeWorker.instances[0].emit({ ...laneResult(0, [move(0, 2, 0), move(1, 4, 1)]), edge: true });
+    FakeWorker.instances[1].emit({ ...laneResult(1, [move(0, 3, 2), move(1, 4, 4, true)]), edge: true });
+    assert.equal(observed.length, 4);
+    assert.equal(observed[3].moves.find((m) => m.cell === 0).lower, 2);
+    assert.equal(observed[3].moves.find((m) => m.cell === 0).exact, true);
+    assert.equal(observed[3].stats.allMovesExact, true);
+    assert.equal(observed[3].stats.state, "optimal"); // A observed before every lane stopped
+    assert.equal(uiEmitted.length, 2); // the all-moves proof bypassed the UI limiter
+    assert.equal(uiEmitted[1].sequence, 4);
+    FakeWorker.instances[0].emit({ ...laneResult(0, [move(0, 2, 2, true), move(1, 4, 4, true)],
+        { settled: true }), edge: true });
+    FakeWorker.instances[1].emit({ ...laneResult(1, [move(0, 3, 2), move(1, 4, 4, true)],
+        { settled: true }), edge: true });
+    assert.equal(observed.at(-1).stats.state, "proven"); // terminal snapshot still goes through
+    assert.equal(uiEmitted.at(-1).stats.state, "proven");
+    edgePool.terminate();
+
+    // the first proven zero is a milestone: published at once, then latched
+    FakeWorker.instances = [];
+    const zeroPool = new EngineWorkerPool("https://example.test/worker.js", {
+        Worker: FakeWorker,
+        laneCount: 1,
+        mergeIntervalMs: 10_000,
+    });
+    const zeroUi = [];
+    zeroPool.onmessage = (event) => {
+        if (event.data.type === "result") zeroUi.push(event.data);
+    };
+    zeroPool.postMessage({ type: "analyze", id: 7, board: new Uint8Array(144).fill(1) });
+    FakeWorker.instances[0].emit(laneResult(0, [move(0, 5, 0), move(1, 4, 1)]));
+    FakeWorker.instances[0].emit({ ...laneResult(0, [move(0, 0, 0, true), move(1, 4, 1)]), edge: true });
+    assert.equal(zeroUi.length, 2);
+    assert.equal(zeroUi[1].moves[0].score, 0);
+    FakeWorker.instances[0].emit({ ...laneResult(0, [move(0, 0, 0, true), move(1, 3, 1)]), edge: true });
+    assert.equal(zeroUi.length, 2); // a later edge with the same zero is ordinary progress
+    zeroPool.postMessage({ type: "analyze", id: 8, board: new Uint8Array(144).fill(2) });
+    FakeWorker.instances[0].emit({ ...laneResult(0, [move(0, 5, 0), move(1, 4, 1)]), id: 8 });
+    FakeWorker.instances[0].emit({ ...laneResult(0, [move(0, 0, 0, true), move(1, 4, 1)]), id: 8, edge: true });
+    assert.equal(zeroUi.at(-1).sequence, 2); // latches and sequence reset per analysis
+    assert.equal(zeroUi.at(-1).moves[0].score, 0);
+    zeroPool.terminate();
+
+    // a terminal board has no legal move: exact by itself, with its remaining count
+    const terminal = mergeLaneResults([
+        { ...laneResult(0, []), remaining: 7, stats: { ...laneResult(0, []).stats, settled: true } },
+    ], 1);
+    assert.deepEqual([terminal.stats.positionLower, terminal.stats.positionUpper,
+        terminal.stats.positionExact, terminal.stats.allMovesExact, terminal.stats.state],
+    [7, 7, true, true, "proven"]);
 }
 
 console.log("ok    adaptive engine worker pool");

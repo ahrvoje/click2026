@@ -9,8 +9,10 @@
  */
 
 const DEFAULT_MAX_LANES = 16;
-const PRIMARY_MEMORY_MIB = 178;
-const SATELLITE_MEMORY_MIB = 46;
+// WASM linear memory measured after instantiation (2^23-entry primary and
+// 2^22-entry satellite value tables in cache-line buckets).
+const PRIMARY_MEMORY_MIB = 157;
+const SATELLITE_MEMORY_MIB = 93;
 // Lane results arrive up to laneCount / POST_INTERVAL times per second — on a
 // 16-lane pool that is ~100 per second — and merging, certifying, signing and
 // re-emitting on every arrival scales main-thread cost with the lane count,
@@ -49,8 +51,8 @@ export function detectParallelCapabilities(nav = globalThis.navigator ?? {}) {
 /**
  * Pick a safe number of full WASM instances.
  *
- * The primary exact-capable instance reserves about 178 MiB. Each beam/root
- * satellite uses the compact 46 MiB build, so phones stay at one lane while
+ * The primary exact-capable instance reserves about 157 MiB. Each beam/root
+ * satellite uses the compact 93 MiB build, so phones stay at one lane while
  * many-core desktops can safely reach sixteen. Callers may lower maxLanes, and
  * tests/developer tools may explicitly force a count.
  */
@@ -77,8 +79,8 @@ export function selectLaneCount(capabilities, options = {}) {
 
     // Navigator.deviceMemory is privacy-rounded and capped (commonly at
     // 8 GiB), so it is useful for detecting small devices, not large ones.
-    // Reserve no more than roughly 10% for the 178 MiB primary plus compact
-    // 46 MiB satellites. This is intentionally only a low-memory guard:
+    // Reserve no more than roughly 10% for the 157 MiB primary plus compact
+    // 93 MiB satellites. This is intentionally only a low-memory guard:
     // Navigator.deviceMemory is commonly capped at 8 even on large desktops.
     let byMemory = maxLanes;
     if (memoryGiB > 0 && memoryGiB < 8) {
@@ -166,13 +168,16 @@ function canonicalPrefix(prefix) {
 const thresholdTaskKey = (rootCell, prefix) => `${rootCell}/${prefix.join(",")}`;
 const thresholdAttemptKey = (id, target) => `${id}/${target}`;
 
-function proofOf(moves) {
+// A board without a legal move is terminal: its remaining count is its exact
+// value and the empty move table is vacuously all-exact.
+function proofOf(moves, remaining) {
     if (moves.length === 0) {
+        const terminal = Number.isFinite(remaining);
         return {
-            positionLower: null,
-            positionUpper: null,
-            positionExact: false,
-            allMovesExact: false,
+            positionLower: terminal ? remaining : null,
+            positionUpper: terminal ? remaining : null,
+            positionExact: terminal,
+            allMovesExact: terminal,
         };
     }
     const positionUpper = Math.min(...moves.map((move) => move.score));
@@ -217,7 +222,7 @@ function sum(items, key) {
     return items.reduce((total, item) => total + nonNegative(item[key]), 0);
 }
 
-function mergeStats(results, moves, expectedLanes) {
+function mergeStats(results, moves, expectedLanes, remaining) {
     const sourceStats = results.map((result) => result.stats ?? {});
     const elapsed = Math.max(1, ...sourceStats.map((stats) => nonNegative(stats.elapsed)));
     const cpus = sourceStats.map(normalizedCpu);
@@ -230,7 +235,7 @@ function mergeStats(results, moves, expectedLanes) {
     const gpuActivePps = gpuPositions / Math.max(1, gpuActiveMs) * 1000;
     const totalPositions = cpuPositions + gpuPositions;
     const gpuIdentity = gpus.find((entry) => entry.profile || entry.adapter) ?? {};
-    const proof = proofOf(moves);
+    const proof = proofOf(moves, remaining);
     const allLanesStopped = results.length === expectedLanes &&
         sourceStats.every((stats) => stats.settled === true);
 
@@ -259,6 +264,8 @@ function mergeStats(results, moves, expectedLanes) {
         ...proof,
         cpu: {
             workers: expectedLanes,
+            // binary variant actually loaded by the primary lane (benchmark identity)
+            simd: results.find((result) => result.stats?.lane === 0)?.stats?.cpu?.simd ?? null,
             positions: cpuPositions,
             // Honest pool wall-average. Summing each lane's lifetime average
             // leaves stale non-zero rates behind after easy owners stop and
@@ -321,10 +328,12 @@ function mergeMoveVersions(versions, cell) {
     if (lower > chosen.score) {
         throw new Error(`lower bound contradicts constructive score for root ${cell}`);
     }
+    // Equality proves the row even when no single lane knows it: the score
+    // has a replayed constructive line and the lower bound is a sound proof.
     return {
         ...chosen,
         lower,
-        exact: false,
+        exact: lower === chosen.score,
     };
 }
 
@@ -363,7 +372,7 @@ export function mergeLaneResults(laneResults, expectedLanes = laneResults.length
         id,
         remaining,
         moves,
-        stats: mergeStats(results, moves, expectedLanes),
+        stats: mergeStats(results, moves, expectedLanes, remaining),
     };
 }
 
@@ -376,6 +385,11 @@ export class EngineWorkerPool {
     constructor(workerURL, options = {}) {
         this.onmessage = null;
         this.onerror = null;
+        // Pre-limiter observer: every merged snapshot, in merge order, with
+        // its worker generation, analysis id, sequence and the pool clock.
+        // Benchmarks latch proof milestones here; the UI still receives the
+        // coalesced stream through onmessage.
+        this.onMergedResult = null;
         this._Worker = options.Worker ?? globalThis.Worker;
         if (!this._Worker) throw new Error("Web Workers are unavailable");
         this._baseURL = new URL(String(workerURL), globalThis.location?.href ?? import.meta.url);
@@ -412,6 +426,10 @@ export class EngineWorkerPool {
         this._mergeIntervalMs = Math.max(0, finiteNumber(options.mergeIntervalMs, MERGE_FLUSH_INTERVAL_MS));
         this._mergeFlushTimer = null;
         this._lastMergeFlushAt = -Infinity;
+        this._analysisStartedAt = 0;
+        this._sequence = 0;
+        this._zeroPublished = false;
+        this._allExactPublished = false;
         this._lastAnalyze = null;
         this._sharedSignature = "";
         this._terminalId = null;
@@ -420,6 +438,7 @@ export class EngineWorkerPool {
         this._thresholdPlan = null;
         this._thresholdFrontier = [];
         this._thresholdFrontierIndex = new Map();
+        this._thresholdRootIndex = null;
         this._thresholdRootPending = new Map();
         this._thresholdOutcomes = new Map();
         this._thresholdRound = -1;
@@ -526,7 +545,7 @@ export class EngineWorkerPool {
             if (move.lower === move.score) move.exact = true;
         }
         merged.moves.sort((a, b) => a.score - b.score || b.size - a.size || a.cell - b.cell);
-        const proof = proofOf(merged.moves);
+        const proof = proofOf(merged.moves, merged.remaining);
         Object.assign(merged.stats, proof);
         merged.stats.state = proof.allMovesExact && merged.stats.settled ? "proven" :
             proof.positionExact ? "optimal" :
@@ -577,6 +596,11 @@ export class EngineWorkerPool {
             target,
             roots: candidates.map((move) => move.cell),
         };
+        // Tasks are owned by the lane that owns their representative root
+        // (stable enumeration ordinal), so one lane's value table sees a
+        // whole root subtree and its transpositions instead of a slice of
+        // every subtree.
+        this._thresholdRootIndex = new Map(merged.moves.map((move) => [move.cell, move.k]));
         this._thresholdPlan = plan;
         this._thresholdRound = 0;
         if (!this._setThresholdFrontier(
@@ -608,9 +632,10 @@ export class EngineWorkerPool {
             epoch: plan.epoch,
             target: plan.target,
             round: this._thresholdRound,
-            tasks: this._thresholdFrontier.map(({ rootCell, prefix }) => ({
+            tasks: this._thresholdFrontier.map(({ rootCell, prefix, lane }) => ({
                 rootCell,
                 prefix: prefix.slice(),
+                lane,
             })),
         };
         for (const worker of this._workers) worker.postMessage(message);
@@ -636,9 +661,14 @@ export class EngineWorkerPool {
             }
             aliasCount += aliases.length;
             const representative = aliases[0];
+            const rootIndex = this._thresholdRootIndex?.get(representative.rootCell);
+            if (!Number.isInteger(rootIndex)) {
+                throw new Error(`threshold task root ${representative.rootCell} has no owner`);
+            }
             return {
                 rootCell: representative.rootCell,
                 prefix: representative.prefix.slice(),
+                lane: rootOwner(rootIndex, this.laneCount),
                 aliases,
                 stateKey: typeof task.stateKey === "string" ? task.stateKey : null,
             };
@@ -748,7 +778,7 @@ export class EngineWorkerPool {
         if (index === undefined) {
             throw new Error(`threshold outcome ${key} is outside the frontier`);
         }
-        if (index % this.laneCount !== lane) {
+        if (this._thresholdFrontier[index].lane !== lane) {
             throw new Error(`lane ${lane} does not own threshold task ${key}`);
         }
         let children = null;
@@ -862,7 +892,11 @@ export class EngineWorkerPool {
             if (message.id !== this._lastAnalyze?.id) return;
             if (message.id === this._terminalId) return;
             this._latest.set(lane, message);
-            this._scheduleResultFlush();
+            // A proof edge (new local score, bound or exact flag) is merged
+            // at once so milestones formed across lanes are observed without
+            // limiter delay; ordinary progress keeps the coalesced cadence.
+            if (message.edge === true) this._flushResults(true);
+            else this._scheduleResultFlush();
             return;
         }
         if (message.type === "error") {
@@ -956,8 +990,12 @@ export class EngineWorkerPool {
         return null;
     }
 
-    _flushResults() {
-        this._lastMergeFlushAt = Date.now();
+    // `urgent` merges a proof-edge snapshot immediately for the observer and
+    // the milestone latches; the UI emission (and the peer seed broadcast)
+    // keeps its cadence unless the merge formed a milestone, a stop or the
+    // terminal snapshot, which must never wait for a timer.
+    _flushResults(urgent = false) {
+        if (!urgent) this._lastMergeFlushAt = Date.now();
         if (this._terminated || this._latest.size === 0) return;
         const id = this._lastAnalyze?.id;
         const snapshots = [...this._latest.values()].filter((result) => result.id === id);
@@ -974,6 +1012,23 @@ export class EngineWorkerPool {
                 merged.stats.stopReason = stopReason;
                 merged.stats.state = merged.stats.allMovesExact ? "proven" : "stopped";
             }
+            merged.workerGeneration = this._generation;
+            merged.analysisId = merged.id;
+            merged.sequence = ++this._sequence;
+            merged.elapsedMs = performance.now() - this._analysisStartedAt;
+            this.onMergedResult?.(merged);
+            const zero = merged.moves.length > 0 && merged.moves[0].score === 0 &&
+                merged.moves[0].exact;
+            const milestone = (zero && !this._zeroPublished) ||
+                (merged.stats.allMovesExact && !this._allExactPublished);
+            if (zero) this._zeroPublished = true;
+            if (merged.stats.allMovesExact) this._allExactPublished = true;
+            if (urgent && !milestone && !stopReason && !merged.stats.settled &&
+                Date.now() - this._lastMergeFlushAt < this._mergeIntervalMs) {
+                this._scheduleResultFlush();
+                return;
+            }
+            this._lastMergeFlushAt = Date.now();
             if (merged.stats.settled) {
                 this._terminalId = merged.id;
             }
@@ -992,16 +1047,20 @@ export class EngineWorkerPool {
                 this._caretakerStopId = merged.id;
                 this._workers[0]?.postMessage({ type: "stop-caretaker", id: merged.id });
             }
+            // Every strict change of the merged table — a better line, a
+            // proof or a raised lower bound — is shared with all lanes.
             const signature = merged.moves.map((move) =>
-                `${move.cell}:${move.score}:${move.exact ? 1 : 0}:${move.line?.join(",") ?? ""}`)
+                `${move.cell}:${move.score}:${move.lower}:${move.exact ? 1 : 0}:${move.line?.join(",") ?? ""}`)
                 .join("|");
             if (signature !== this._sharedSignature) {
                 this._sharedSignature = signature;
                 const seeds = merged.moves
                     .filter((move) => Array.isArray(move.line) && move.line.length > 0)
                     .map((move) => ({
+                        cell: move.cell,
                         line: move.line,
                         score: move.score,
+                        lower: move.lower,
                         exact: move.exact,
                     }));
                 for (const worker of this._workers) {
@@ -1046,6 +1105,10 @@ export class EngineWorkerPool {
                 board: message.board instanceof Uint8Array ?
                     message.board.slice() : Uint8Array.from(message.board),
             };
+            this._sequence = 0;
+            this._zeroPublished = false;
+            this._allExactPublished = false;
+            this._analysisStartedAt = performance.now();
             this._broadcastAnalyze(this._lastAnalyze);
             return;
         }

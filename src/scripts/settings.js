@@ -27,16 +27,17 @@ const DEFAULT_POSITIONS_M = 1000;
 // lanes and of the GPU device the analysis may keep busy. 0 turns that
 // processor's sustained search off entirely (with CPU at 0 the instant
 // baselines and replay validation still run). The desktop defaults pair the
-// power-efficient GPU playout pump with the 1% CPU whisper mode — a single
-// lane trickling toward exact proofs — so long continuous play stays quiet
-// while proofs still land. Mobile processors are far weaker, so those
+// power-efficient GPU playout pump with a 10% CPU share — a lane or two
+// running flat out toward exact proofs (16 lanes × 10% = 2 lanes) — so long
+// continuous play stays quiet while proofs still land in reasonable time.
+// Mobile processors are far weaker, so those
 // defaults would barely move the analysis — mobile starts at higher shares
 // instead. When the GPU side is off or unavailable and the CPU share is 0,
 // the CPU fallback snaps to a modest nonzero share instead
 // (see normalizeSettings).
 const MIN_RESOURCE_PERCENT = 1;
 const MAX_RESOURCE_PERCENT = 100;
-const DEFAULT_CPU_RESOURCE_PERCENT = 1;
+const DEFAULT_CPU_RESOURCE_PERCENT = 10;
 const DEFAULT_GPU_RESOURCE_PERCENT = 15;
 const MOBILE_CPU_RESOURCE_PERCENT = 25;
 const MOBILE_GPU_RESOURCE_PERCENT = 40;

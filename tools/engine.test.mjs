@@ -1782,6 +1782,111 @@ suite("budgeted child proof keeps a witness without claiming exactness", () => {
         "committed partial witness does not replay", after);
 });
 
+suite("exact operations carry a scope, root and token", () => {
+    const position = Array.from({ length: SIZE }, () => Array(SIZE).fill(0));
+    for (const [x, column] of ["231", "123", "223", "132"].entries()) {
+        for (let y = 0; y < column.length; y++) position[x][y] = Number(column[y]);
+    }
+    const fresh = () => {
+        setIOBoard(position);
+        eng.setBoard();
+        return JSON.stringify(collectResults().roots);
+    };
+    const runChild = (k, budget = 100_000) => {
+        const token = eng.exactBeginChild(k, budget);
+        let r = -1;
+        while (r === -1) r = eng.exactStep(1_000);
+        return { token, r };
+    };
+    const unchanged = (before, title) =>
+        check(JSON.stringify(collectResults().roots) === before, title);
+
+    // a child completion is not a whole-position completion, and vice versa
+    let before = fresh();
+    let { token, r } = runChild(0);
+    check(token > 0 && r >= 0, "scope fixture child search did not complete", { token, r });
+    check(eng.exactMerge() > SIZE * SIZE, "child completion merged through the whole-position API");
+    unchanged(before, "rejected whole merge changed the table");
+    check(eng.exactMergeChild(1) > SIZE * SIZE, "child completion merged into another root");
+    unchanged(before, "wrong-root merge changed the table");
+    check(eng.exactMergeChild(0) === r, "matching child merge was rejected");
+    check(collectResults().roots[0].exact, "matching child merge did not prove its root");
+    check(eng.exactMergeChild(0) > SIZE * SIZE, "consumed child operation merged twice");
+
+    before = fresh();
+    check(eng.exactBegin(100_000) > 0, "whole begin issued no token");
+    r = -1;
+    while (r === -1) r = eng.exactStep(1_000);
+    check(r >= 0, "scope fixture whole search did not complete", { r });
+    check(eng.exactMergeChild(0) > SIZE * SIZE && eng.exactCommitChild(0) > SIZE * SIZE,
+        "whole completion merged or committed as a child result");
+    unchanged(before, "rejected child merge changed the table");
+    check(eng.exactMerge() === r, "matching whole merge was rejected");
+    check(eng.exactMerge() > SIZE * SIZE, "consumed whole operation merged twice");
+
+    // a threshold or value begin reuses the arena and invalidates the token
+    before = fresh();
+    ({ token, r } = runChild(0));
+    check(eng.thresholdBeginChild(1, 0, 1) !== -2, "arena fixture threshold begin failed");
+    eng.thresholdCancel();
+    check(eng.exactMergeChild(0) > SIZE * SIZE, "threshold begin left a child completion mergeable");
+    unchanged(before, "stale child merge after threshold changed the table");
+    ({ token, r } = runChild(0));
+    let v = eng.vsBegin(1, 1);
+    while (v === -1) v = eng.vsStep(1);
+    check(eng.exactMergeChild(0) > SIZE * SIZE, "value begin left a child completion mergeable");
+    unchanged(before, "stale child merge after value solve changed the table");
+
+    // every token dies with setBoard
+    ({ token, r } = runChild(0));
+    fresh();
+    check(eng.exactMergeChild(0) > SIZE * SIZE && eng.exactCommitChild(0) > SIZE * SIZE,
+        "setBoard left a child operation mergeable");
+    check(!collectResults().roots[0].exact, "stale merge after setBoard proved a root");
+
+    // a witness seek proves its root only for the value the solver completed
+    fresh();
+    v = eng.vsBegin(0, 1_000_000);
+    while (v === -1) v = eng.vsStep(1_000);
+    check(v >= 0, "seek fixture value solve did not complete", { v });
+    const seekBest = collectResults().roots[0].best;
+    check(eng.exactChildSeek(0, 1_000_000, seekBest) > 0, "witness seek issued no token");
+    let s = -1;
+    while (s === -1) s = eng.exactStep(1_000);
+    if (seekBest !== v) {
+        check(s === seekBest && eng.exactMergeChild(0) > SIZE * SIZE,
+            "unauthorized witness seek claimed exactness", { s, v, seekBest });
+        check(!collectResults().roots[0].exact, "unauthorized seek marked the root exact");
+    }
+    check(eng.exactChildSeek(0, 1_000_000, v) > 0, "authorized seek issued no token");
+    s = -1;
+    while (s === -1) s = eng.exactStep(1_000);
+    check(s === v && eng.exactMergeChild(0) === v, "authorized witness seek was rejected", { s, v });
+    check(collectResults().roots[0].exact && collectResults().roots[0].best === v,
+        "authorized seek did not prove its root");
+
+    // budget boundary: a slice never copies, applies or counts a child beyond
+    // its budget, so zero-budget and boundary searches leave exact counts
+    const wide = [
+        "155541400000", "535500000000", "240000000000", "531240000000",
+        "513100000000", "251000000000", "553112100000", "334121000000",
+        "121531215000", "344323150000", "532435342530", "000000000000",
+    ].map((column) => Array.from(column, Number));
+    for (const budget of [0, 1, 7, 1000]) {
+        setIOBoard(wide);
+        eng.setBoard();
+        const nodes = collectResults().stats.nodes;
+        check(eng.exactBeginChild(0, budget) > 0, "budget fixture begin failed", { budget });
+        let b = -1;
+        while (b === -1) b = eng.exactStep(3);
+        const spent = collectResults().stats.nodes - nodes;
+        check(b === -2 && spent === budget, "budget boundary expanded a stranded child",
+            { budget, b, spent });
+        check(eng.exactBeginChild(0, -1) === 0 && eng.exactStep(1) === -2,
+            "negative budget was accepted", { budget });
+    }
+});
+
 suite("whole-position exact proof raises every root lower bound", () => {
     const position = Array.from({ length: SIZE }, () => Array(SIZE).fill(0));
     for (const [x, column] of ["231", "123", "223", "132"].entries()) {
@@ -2017,6 +2122,93 @@ suite("threshold solver persists and composes completed no-target proofs", () =>
     eng.setBoard();
     check(eng.thresholdMerge() > SIZE * SIZE,
         "setBoard left an old threshold proof mergeable");
+});
+
+suite("value search consumes threshold certificates as lower bounds", () => {
+    // unified probe: exact entries win, the strongest certificate is reported,
+    // transient stamps and same-bucket foreign keys are ignored
+    const probeBoard = Array.from({ length: SIZE }, () => Array(SIZE).fill(0));
+    for (const [x, column] of ["23122", "2213", "113313", "23"].entries()) {
+        for (let y = 0; y < column.length; y++) probeBoard[x][y] = Number(column[y]);
+    }
+    const probe = () => ({ exact: eng.testVttProbe(), lower: eng.testVttHitLower(), move: eng.testVttHitMove() });
+    const clearBucket = () => {
+        for (let way = 0; way < 4; way++) eng.testVttInject(way, 0, 0, 0, 0);
+    };
+    setIOBoard(probeBoard);
+    clearBucket();
+    check(JSON.stringify(probe()) === JSON.stringify({ exact: -1, lower: -1, move: -1 }),
+        "empty bucket probe is not a clean miss", probe());
+    eng.testVttInject(0, 0, 2, 0, 0);
+    check(probe().exact === -1 && probe().lower === 1, "stamp 2 did not decode as lower 1", probe());
+    eng.testVttInject(0, 0, 146, 0, 0);
+    check(probe().lower === 145, "stamp 146 did not decode as lower 145", probe());
+    eng.testVttInject(0, 0, 147, 0, 0);
+    check(probe().lower === -1 && probe().exact === -1, "transient stamp 147 was consumed", probe());
+    clearBucket();
+    eng.testVttInject(0, 0, 5, 0, 0);
+    eng.testVttInject(1, 0, 40, 0, 0);
+    eng.testVttInject(2, 0, 12, 0, 0);
+    check(probe().lower === 39, "strongest matching certificate was not selected", probe());
+    eng.testVttInject(3, 0, 1, 3, 7);
+    check(JSON.stringify(probe()) === JSON.stringify({ exact: 3, lower: 39, move: 7 }),
+        "exact entry did not take precedence over certificates", probe());
+    clearBucket();
+    eng.testVttInject(0, 1, 100, 0, 0);
+    eng.testVttInject(1, 2, 1, 4, 9);
+    check(JSON.stringify(probe()) === JSON.stringify({ exact: -1, lower: -1, move: -1 }),
+        "same-bucket entries with another key were consumed", probe());
+    clearBucket();
+
+    // Root AC (rep 2) has exact value 1 and static lower bound 0. A certificate
+    // `value > 0` for its child board — as left by another root's threshold
+    // search, a coordinated prefix task or an earlier position — must raise
+    // the root frame bound: the value solve returns the same value and a
+    // replayable line with no more expansions than a cold table needs.
+    setIOBoard(probeBoard);
+    eng.setBoard();
+    const ac = collectResults().roots.findIndex((root) => root.rep === 2);
+    check(eng.getRootLower(ac) === 0, "certificate fixture root bound is not weak");
+    const coldEng = new WebAssembly.Instance(new WebAssembly.Module(wasmBytes), {
+        env: { abort: () => { throw new Error("wasm abort"); } },
+    }).exports;
+    new Uint8Array(coldEng.memory.buffer).set(positionToBytes(probeBoard), coldEng.ioPtr());
+    coldEng.setBoard();
+    const coldNodes = () => {
+        const len = coldEng.collect();
+        return new DataView(coldEng.memory.buffer, coldEng.ioPtr(), len).getUint32(4, true);
+    };
+    const coldBefore = coldNodes();
+    let coldValue = coldEng.vsBegin(ac, 10_000_000);
+    while (coldValue === -1) coldValue = coldEng.vsStep(1_000);
+    const coldSpent = coldNodes() - coldBefore;
+
+    eng.childToIO(ac);
+    eng.testVttInject(0, 0, 2, 0, 0); // value > 0 for the child board itself
+    const hitsBefore = eng.getVttCertificateHits();
+    const before = collectResults().stats.nodes;
+    let value = eng.vsBegin(ac, 10_000_000);
+    while (value === -1) value = eng.vsStep(1); // one-position slicing
+    const spent = collectResults().stats.nodes - before;
+    check(value === 1 && value === coldValue, "warmed value solve changed the value", { value, coldValue });
+    check(eng.getVttCertificateHits() > hitsBefore, "value solve consumed no certificate");
+    check(spent <= coldSpent, "certificates increased value-search expansions", { spent, coldSpent });
+    check(eng.vsBuildLine(ac, value) === 1 || eng.seedExactByCell(2, value) === 1,
+        "warmed value solve left no line");
+    const proven = collectResults().roots[ac];
+    check(proven.exact && proven.best === 1 && replayLine(probeBoard, proven.line) === 1,
+        "warmed value solve did not prove a replayable line", proven);
+
+    // the same root's own threshold miss raises its bound directly; the
+    // later value solve must still agree with the certificate-free value
+    setIOBoard(probeBoard);
+    eng.setBoard();
+    let miss = eng.thresholdBeginChild(ac, 0, 10_000_000);
+    while (miss === -1) miss = eng.thresholdStep(1_000);
+    check(miss === 1 && eng.thresholdMerge() === 1, "certificate fixture threshold did not miss", { miss });
+    let after = eng.vsBegin(ac, 10_000_000);
+    while (after === -1) after = eng.vsStep(1_000);
+    check(after === 1, "value solve after an own threshold miss changed the value", { after });
 });
 
 suite("threshold decisions agree with exhaustive small-board values", () => {

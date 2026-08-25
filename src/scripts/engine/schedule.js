@@ -123,13 +123,16 @@ export function canTransferExactSuffix(previous, move, nextBoardKey) {
 // The position value is certified when the minimum effective lower bound
 // meets the minimum constructive upper bound. This is deliberately separate
 // from having an exact value for every alternative move.
-export function summarizePositionProof(moves, lowerOf) {
+// A board without a legal move is terminal: its remaining count is its exact
+// value and the empty move table is vacuously all-exact.
+export function summarizePositionProof(moves, lowerOf, remaining = null) {
     if (moves.length === 0) {
+        const terminal = Number.isFinite(remaining);
         return {
-            positionLower: null,
-            positionUpper: null,
-            positionExact: false,
-            allMovesExact: false,
+            positionLower: terminal ? remaining : null,
+            positionUpper: terminal ? remaining : null,
+            positionExact: terminal,
+            allMovesExact: terminal,
         };
     }
 

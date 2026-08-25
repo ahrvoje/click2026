@@ -54,14 +54,14 @@
 // These query revisions must match ENGINE_ASSET_VERSION in engine-ui.js.
 // Versioning the complete module graph prevents a cached pre-change helper
 // from making the worker fail during static module linking.
-import { createGpu, dominantColor } from "./gpu.js?build=20260719-engine11";
+import { createGpu, dominantColor } from "./gpu.js?build=20260825-engine12";
 import {
     analysisState, canTransferExactSuffix, caretakerProofCandidates, createSearchProgress,
     exactCandidateOrder, mirrorClickedPrefixTasks, positionProofCandidates, recordSearchPass,
     remainingAfterMove, roundRobinPrefixTasks, settlementReady, shouldGpuCaretake,
     summarizePositionProof,
-} from "./schedule.js?build=20260719-engine11";
-import { laneOwnsRoot, laneSeed } from "./pool.js?build=20260719-engine11";
+} from "./schedule.js?build=20260825-engine12";
+import { laneOwnsRoot, laneSeed } from "./pool.js?build=20260825-engine12";
 
 const workerParams = new URL(self.location.href).searchParams;
 const LANES = Math.max(1, Number.parseInt(workerParams.get("lanes") ?? "1", 10) || 1);
@@ -150,6 +150,10 @@ let job = null;
 let jobVersion = 0;
 let kickWaiter = null;
 const jobChangeWaiters = new Set();
+// WASM result revision of the last posted snapshot. A newer revision is a
+// proof edge (a score fell, a lower bound rose or a row became exact) that
+// bypasses the post limiter; see post() below.
+let postedVersion = -1;
 
 // warm-start memory: boardKey -> last posted move list (lines, scores, proofs);
 // insertion order doubles as LRU order
@@ -250,6 +254,9 @@ async function pace() {
 }
 
 const mem = () => new Uint8Array(eng.memory.buffer);
+// Exact board identity for the warm-start caches: one fixed-length string of
+// all 144 cell bytes, so two different boards can never share a key.
+const boardKey = (board) => String.fromCharCode(...board);
 // `k` is WASM's deterministic ascending-representative enumeration index. It
 // remains attached to a row when collectResults() sorts rows for display, and
 // unlike representative-cell modulo it balances root counts across the pool.
@@ -286,6 +293,7 @@ self.onmessage = (event) => {
         // Share only replayable constructive lines and independently proven
         // flags. seedLine validates every move inside WASM before accepting
         // it, so a stale or malformed peer result cannot corrupt this lane.
+        const before = eng.getResultVersion();
         for (const seed of msg.seeds ?? []) {
             if (!Array.isArray(seed.line) || seed.line.length === 0 || seed.line.length > 80) continue;
             mem().set(Uint8Array.from(seed.line), IO);
@@ -293,7 +301,16 @@ self.onmessage = (event) => {
             if (seed.exact && final === seed.score) {
                 eng.seedExactByCell(seed.line[0], seed.score);
             }
+            // The merged lower bound is the maximum of sound peer proofs. It
+            // is applied after the line so it can never cross the local
+            // replayable upper bound; WASM keeps it monotone and interval-safe.
+            if (Number.isInteger(seed.lower) && seed.lower > 0) {
+                eng.seedRootLowerByCell(seed.cell ?? seed.line[0], seed.lower);
+            }
         }
+        // The pool already holds these peer values: they are no proof edge of
+        // this lane. A local change that was still unposted keeps its edge.
+        if (before === postedVersion) postedVersion = eng.getResultVersion();
     } else if (msg.type === "stop" && job && msg.id === job.id) {
         // A user-configured limit (first zero, time, position count) ended
         // this analysis. The pool has already emitted the terminal snapshot,
@@ -331,6 +348,7 @@ self.onmessage = (event) => {
             tasks: Array.isArray(msg.tasks) ? msg.tasks.map((task) => ({
                 rootCell: task.rootCell,
                 prefix: Array.isArray(task.prefix) ? task.prefix.slice() : [],
+                lane: task.lane,
             })) : [],
         };
     } else if (msg.type === "threshold-cancel" && thresholdPlan &&
@@ -428,7 +446,7 @@ async function analyze(myJob, isStale) {
     // clicked child: it would own some of that child's second moves. Keep all
     // lanes alive through the bounded virtual-child audit below.
     let virtualChildAuditComplete = false;
-    const key = myJob.board.join(",");
+    const key = boardKey(myJob.board);
     // Batches submitted by the replaced position still update lifetime
     // counters when they complete. Let this position start its CPU baseline
     // immediately, but hold its GPU counter baseline until those old bounded
@@ -443,6 +461,7 @@ async function analyze(myJob, isStale) {
 
     mem().set(myJob.board, IO);
     eng.setBoard();
+    postedVersion = -1;
     // Capture the exact one-ply relation before any search mutates IO. It is
     // the proof boundary for carrying an exact parent result into the next
     // displayed position; replaying a legal suffix alone proves only an upper
@@ -450,13 +469,14 @@ async function analyze(myJob, isStale) {
     const analysisChildKeys = new Map();
     for (const root of collectResults().moves) {
         if (eng.childToIO(root.k) === 1) {
-            analysisChildKeys.set(root.cell,
-                mem().slice(IO, IO + SIZE * SIZE).join(","));
+            analysisChildKeys.set(root.cell, boardKey(mem().subarray(IO, IO + SIZE * SIZE)));
         }
     }
-    seedFromMemory(key);
+    seedFromMemory(key, analysisChildKeys);
 
     const post = (settled) => {
+        const version = eng.getResultVersion();
+        const edge = version !== postedVersion;
         const { moves, nodes, depth, width, remaining, cpu } = collectResults();
         latestGpuMoves = moves;
         // Coalesce to the shared cadence at the source. Several stages post
@@ -465,11 +485,14 @@ async function analyze(myJob, isStale) {
         // main thread with tens of thousands of messages per second — enough
         // to starve clicks and the next analyze indefinitely. A suppressed
         // snapshot is never lost: every stage posts again within the interval
-        // and the terminal (settled) snapshot always goes through.
-        if (settled !== true && performance.now() - lastPost < POST_INTERVAL_MS) {
+        // and the terminal (settled) snapshot always goes through. So does a
+        // proof edge: a snapshot carrying a new local score, bound or exact
+        // flag is posted at once and merged immediately by the pool, so the
+        // first zero and the last proof are observed without limiter delay.
+        if (settled !== true && !edge && performance.now() - lastPost < POST_INTERVAL_MS) {
             return moves;
         }
-        const proof = summarizePositionProof(moves, (move) => move.lower);
+        const proof = summarizePositionProof(moves, (move) => move.lower, remaining);
         const elapsed = performance.now() - t0;
         const rawGpu = gpu?.getStats?.() ?? {};
         const gpuBaseline = gpuStart ?? rawGpu;
@@ -513,6 +536,7 @@ async function analyze(myJob, isStale) {
             id: myJob.id,
             remaining,
             moves,
+            edge,
             stats: {
                 nodes,
                 depth,
@@ -547,16 +571,21 @@ async function analyze(myJob, isStale) {
             },
         });
         lastPost = performance.now();
+        postedVersion = version;
         return moves;
     };
 
     const postIfDue = () => {
-        if (performance.now() - lastPost > POST_INTERVAL_MS) post(false);
+        if (performance.now() - lastPost > POST_INTERVAL_MS ||
+            eng.getResultVersion() !== postedVersion) post(false);
     };
 
     // 1. greedy baselines are already in (setBoard), show them immediately
+    if (collectResults().moves.length === 0) {
+        post(true); // terminal position: exact by itself, nothing to analyze
+        return;
+    }
     let moves = post(false);
-    if (moves.length === 0) return; // terminal position — nothing to analyze
 
     let seedBase = laneSeed(1, LANE, 0);
     let gpuSeedBase = laneSeed(0x47505531 ^ (Number(myJob.id) || 0), LANE, 2);
@@ -1454,7 +1483,7 @@ function uncoveredPrivateCandidates(moves, maxWidths) {
 // of such a line is a line of THIS position). seedLine() replay-validates
 // every candidate inside WASM, so wrong guesses are rejected, never trusted.
 // This is what lets a played "0 ★" suggestion keep its clearing line instantly.
-function seedFromMemory(key) {
+function seedFromMemory(key, childKeys) {
     const seeds = [];
 
     const cached = resultCache.get(key);
@@ -1477,14 +1506,12 @@ function seedFromMemory(key) {
     }
 
     // Rewind/general transposition reuse: this position may be the parent of
-    // a cached board. Materialize every one-ply child, and when its board key
-    // is known, prepend the creating root move to each cached continuation.
-    // seedLine replay-validates the composition. This makes moving backward
-    // retain a clearing line instead of only supporting forward suffixes.
-    const roots = collectResults().moves;
-    for (const root of roots) {
-        if (eng.childToIO(root.k) !== 1) continue;
-        const childKey = mem().slice(IO, IO + SIZE * SIZE).join(",");
+    // a cached board. The analysis already materialized every one-ply child;
+    // when a child's board key is known, prepend the creating root move to
+    // each cached continuation. seedLine replay-validates the composition.
+    // This makes moving backward retain a clearing line instead of only
+    // supporting forward suffixes.
+    for (const [rootCell, childKey] of childKeys) {
         const childMoves = resultCache.get(childKey);
         if (!childMoves || childMoves.length === 0) continue;
         const childPositionExact = summarizePositionProof(
@@ -1493,7 +1520,7 @@ function seedFromMemory(key) {
             const child = childMoves[rank];
             if (child.line.length === 0) continue;
             seeds.push({
-                line: [root.cell, ...child.line],
+                line: [rootCell, ...child.line],
                 exact: childPositionExact && rank === 0,
                 score: child.score,
             });
@@ -1630,9 +1657,8 @@ function createCoordinatedThresholdLadder(isStale, postIfDue) {
         if (samePlan(plan)) return true;
         cancel();
         const tasks = [];
-        for (let ordinal = 0; ordinal < plan.tasks.length; ordinal++) {
-            if (ordinal % LANES !== LANE) continue;
-            const source = plan.tasks[ordinal];
+        for (const source of plan.tasks) {
+            if (source.lane !== LANE) continue; // owned by the representative root's lane
             const row = moves.find((move) => move.cell === source.rootCell);
             if (!row || !Array.isArray(source.prefix) || source.prefix.length >= 80) {
                 throw new Error(`invalid coordinated threshold task ${source.rootCell}/${source.prefix}`);
@@ -2092,7 +2118,7 @@ async function main() {
     for (const name of [`${stem}.wasm`, `${stem}-scalar.wasm`]) {
         try {
             const wasmURL = new URL(`./${name}`, import.meta.url);
-            wasmURL.searchParams.set("build", "20260719-engine11");
+            wasmURL.searchParams.set("build", "20260825-engine12");
             const response = await fetch(wasmURL);
             if (!response.ok) throw new Error(`${name} HTTP ${response.status} ${response.statusText}`);
             const bytes = await response.arrayBuffer();

@@ -10,6 +10,8 @@ ranking paths. CPU and GPU work are counted separately in the UI.
 
 This document is the maintenance manual: game analysis, algorithms, data
 layout, protocols, tuning method, and the reasoning behind each decision.
+The developer handoff for the reviewed improvement set is
+[ENGINE_IMPLEMENTATION_RECOMMENDATIONS.md](ENGINE_IMPLEMENTATION_RECOMMENDATIONS.md).
 
 ---
 
@@ -133,10 +135,13 @@ often capped, so it is used as a low-memory guard rather than proof that a
 desktop has little RAM.
 
 Lane 0 loads the full 2^23-entry value/certificate memo and starts at about
-178 MiB of WASM linear memory. Each additional lane loads a compact 2^20-entry
-memo and starts at about 46 MiB. Compact lanes can still run every search stage
+157 MiB of WASM linear memory (measured after instantiation; 178 MiB with the
+former split-array tables). Each additional lane loads a compact 2^22-entry
+memo and starts at about 93 MiB (74 MiB with the former 2^20 entries, which
+thrashed once a satellite proved whole root subtrees). Compact lanes can
+still run every search stage
 on their owned roots; their smaller memo trades exact-search cache retention
-for safe total memory. Sixteen lanes reserve about 868 MiB in total. The
+for safe total memory. Sixteen lanes reserve about 1.6 GiB in total. The
 `deviceMemory` guard is applied only to reported values below 8 GiB, because
 browsers commonly cap the value at 8 GiB even on larger desktops. Use
 `?engineWorkers=N` to force 1–16 lanes for diagnosis and benchmarks.
@@ -155,11 +160,28 @@ means the score is proved optimal, either by equality with an admissible bound
 or by exact search. Scores only ever improve (decrease) while the engine keeps
 thinking, exactly like a chess engine deepening.
 
+Every root row obeys `exact ⇒ lower == score` inside WASM as well as in the
+merged pool table: one setter (`markRootExactValue`) is the only writer of the
+exact flag, and it refuses a claimed value below the sound lower bound or
+different from the replayable score instead of clamping it (such attempts are
+counted in `getExactContradictions()` for diagnostics). Score decreases and
+lower-bound increases advance a monotone `getResultVersion()` revision, which
+is what lets the worker publish a proof edge immediately (Section 4).
+
 The whole position has a constructive upper bound equal to the minimum root
 score. Its admissible lower bound is the minimum, over all roots, of the exact
 score for a proved row and that row's `lower` bound otherwise. Equality proves
 the position optimum even if some non-optimal alternatives remain unresolved;
-this is reported separately from proving every row.
+this is reported separately from proving every row. A board without any legal
+move is terminal: its remaining count is its exact value and the empty move
+table is vacuously all-exact, so the worker posts one settled result.
+
+The benchmark suite therefore latches two different proof milestones. **First
+proven zero** is the first merged, replayable score-0 line; zero is necessarily
+optimal. **All-moves proof** is the first merged snapshot with
+`allMovesExact === true`. It does not wait for protocol state `"proven"`, which
+also requires every lane to stop. See `docs/BENCHMARKS.md` for the versioned
+two-objective Pareto protocol.
 
 ## 4. Search pipeline (per position)
 
@@ -346,8 +368,13 @@ heuristic or malformed line into a score or proof.
      proving alternative rows. At child remaining `≤ 64` it first tries a
      2 M-node incumbent-driven B&B; 65–88 goes directly to the persistent exact
      value memo. Value retries retain their DFS frontier and completed cache
-     entries; budgets escalate ×4 up to the WASM-safe i32 limit. A finished
-     exact proof marks the row ✓.
+     entries; budgets escalate ×4 up to the WASM-safe i32 limit. (Closing a
+     gap-one row with a Boolean threshold decision instead was measured and
+     rejected: the threshold solver has no memo of failed subtrees beyond
+     certificates and ran 2.5× longer than the value memo on the move-12
+     case; see the improvement log. A lazy delete-relaxation bound at proof
+     entry was likewise measured and dropped: it never exceeded the setup
+     bound on the suite.) A finished exact proof marks the row ✓.
    Proof and terminal states are distinct. **`optimal ✓`** means the global
    position bounds agree, so the best achievable score cannot change; the
    worker nevertheless keeps the existing playout, locked-pass and max-width
@@ -377,9 +404,16 @@ message preempts within milliseconds. Results are posted at most every
 150 ms — the cap is enforced inside `post()` itself, because on a warm cache
 whole passes complete in microseconds and per-stage posts from sixteen lanes
 once flooded the main thread with tens of thousands of messages per second,
-starving clicks and the next `analyze` indefinitely. Only the terminal
-(settled) snapshot bypasses the cap. Posted results are incrementally merged
-by the pool.
+starving clicks and the next `analyze` indefinitely. Two kinds of snapshot
+bypass the cap: the terminal (settled) snapshot, and a **proof edge** — a
+snapshot whose WASM result revision advanced since the last post, i.e. a
+score fell, a lower bound rose or a row became exact locally (peer values
+seeded by a `merge` message are not edges). An edge result is merged by the
+pool immediately and handed to its pre-limiter observer (`onMergedResult`);
+the UI keeps its coalesced cadence unless the merge formed a new milestone
+(first proven zero, first all-moves proof), a user stop or the terminal
+snapshot, which are emitted at once. Edges are bounded by the number of
+strict improvements, so they cannot flood the main thread.
 An already-submitted GPU dispatch cannot be cancelled, but stale CPU analysis
 returns immediately and the new position resumes GPU submissions after the
 shared device resources become available.
@@ -520,9 +554,26 @@ Entry points sharing the machinery:
   prefix never proves the whole parent; only a constructive target that meets
   the independently computed parent lower bound can set the exact flag.
 
+Every generic exact operation carries an explicit identity: `exactBegin`,
+`exactBeginChild`, `exactChildSeek` and `exactBeginRootPrefixSeek` return a
+fresh nonzero token and record the operation's scope (whole position, child
+B&B, child witness seek, fixed prefix) and root. `exactMerge`,
+`exactMergeChild(k)`, `exactCommitChild(k)` and `exactCommitRootPrefix(token)`
+verify that scope and root before touching any row, consume the operation on
+success, and return `NO_SCORE` without mutation otherwise. Threshold and value
+begins reuse the arena and invalidate the generic operation; `setBoard`
+invalidates every operation. A child witness seek may mark its root exact only
+when the value solver already completed the same root at the same value
+(`valueSolvedRoot/valueSolvedValue`); any other seek commits its replayable
+witness as an upper bound only. Budget checks run before a child is copied or
+counted, as in the threshold and value solvers, so a budget stop never leaves
+an applied but unprocessed expansion.
+
 Above the persistent-exact gate, the post-beam position-proof portfolio uses
-the same child B&B machinery with a hard 2 M-node budget per root. It is a
-prioritized witness/proof portfolio capped at 16 roots / 32 M nodes, not an
+the same child B&B machinery with a hard 2 M-node budget per root. Each lane
+probes at most `ceil(16 / lanes)` of its own threatening roots, so the
+board-wide total is about 16 (at most `lanes − 1` more). It is a
+prioritized witness/proof portfolio, not an
 attempt to enumerate the full opening:
 budget exhaustion preserves a better replayable terminal line but does not
 claim that root is exact. The portfolio terminates early when the minimum
@@ -553,9 +604,30 @@ ranges:
 
 An exact value is stronger than a certificate. A certificate for target `T`
 also discharges every lower target, while an exact value at or below `T`
-supplies witness-first move ordering. Four-way replacement prefers durable
+supplies witness-first move ordering. One bucket probe (`vttLookup`) serves
+every consumer: it scans the whole bucket, returns the exact value and policy
+move when present, and otherwise reports the strongest certificate of that
+key as a sound lower bound (`vttHitLower`, stamp − 1). The threshold solver
+uses it as before; the value solver and witness seeks raise their frame bound
+with it (`getVttCertificateHits()` counts such raises). A certificate never
+lowers a bound, never supplies an upper bound or a move, and transient stamps
+are never consumed. Four-way replacement prefers durable
 exact entries and larger completed sub-DAGs; declining or losing a cache entry
 causes only safe re-expansion.
+
+A certificate store into a bucket holding four live exact values evicts the
+shallowest of them when the certificate roots a larger sub-DAG — the same
+depth preference `vttStore` applies among values. The earlier policy declined
+every such store; a threshold decision that runs after value solves have
+filled the table (a late position-mode proof, or the rejected gap-one
+closure experiment) then kept no memory of failed subtrees and re-expanded
+them without bound (case 2 of the benchmark suite failed to finish in 900 s
+that way).
+
+Both tables are laid out as 16-byte entries (key, data, stamp, remaining,
+generation, pad) in 64-byte-aligned four-way buckets, so a probe or a store
+touches exactly one cache line instead of one line per split array. This is
+a layout change only: keys, stamps and the replacement policy are unchanged.
 
 Replacement is additionally **live-analysis-first** across positions. Every
 entry carries the analysis generation of its last store or lookup hit
@@ -575,8 +647,13 @@ For a positive incumbent `U`, the pool coordinates a complete fixed-prefix
 frontier at target `U - 1` for every row with
 `lower ≤ U - 1 < score` whose child has at most 88 cells. The initial frontier
 has one empty-prefix task per candidate.
-Tasks in each broadcast frontier have stable ordinal ownership
-(`taskOrdinal % lanes`), so a retry stays on the same lane. A worker runs
+Every task in a broadcast frontier is owned by the lane that owns the task's
+representative root (`rootOwner(k, lanes)`, carried as `task.lane`), so all
+prefixes below one root — and their retries — run on one lane whose value
+table then covers that whole subtree and its transpositions. The pool rejects
+an outcome from any other lane. (Ownership by task index spread one root over
+all lanes and re-searched every deep transposition per lane; see the
+improvement log.) A worker runs
 `thresholdBeginRootPrefix` with a 250k-node budget. If that budget is exhausted
 before the fixed prefix reaches length three, it returns the task's *complete*
 legal-child manifest and a materialized 144-byte successor board for each
@@ -618,7 +695,7 @@ better, so the stored value is still exact. Values, a best move and the
 state's remaining count are stored in a persistent, four-way memo. The primary
 lane uses 2^23 entries (`VTT`, 104 MiB across
 keys/data/occupancy/depth/generation); compact
-satellites use 2^20 entries. Full buckets first reclaim entries that are
+satellites use 2^22 entries. Full buckets first reclaim entries that are
 unreachable from the current analysis root or untouched since an earlier
 position (the generation policy above), then evict the lowest-remaining live
 state, retaining the larger sub-DAG that is more expensive to
@@ -793,9 +870,9 @@ UI → pool       {type:"analyze", id, board, limits, resourcePercent}  // Uint8
 UI → pool       {type:"throttle", percent, gpuPercent}  // live resource-utilization change; keeps analysis progress
 pool → lane     {type:"analyze", id, board, lane, lanes, gpu, resourcePercent, gpuResourcePercent}
 pool → lane     {type:"throttle", percent, gpuPercent}  // CPU residual + raw GPU share, to every lane
-pool → lane     {type:"merge", id, seeds}        // merged lines/proofs; replay-validated in WASM
+pool → lane     {type:"merge", id, seeds}        // merged {cell, line, score, lower, exact}; replay-validated in WASM
 pool → lane     {type:"threshold-plan", id, epoch, target, roots}
-pool → lane     {type:"threshold-frontier", id, epoch, target, round, tasks}
+pool → lane     {type:"threshold-frontier", id, epoch, target, round, tasks}  // task.lane = owner of its root
 lane → pool     {type:"threshold-prefix-split", ..., rootCell, prefix, children}
 lane → pool     {type:"threshold-prefix-miss", ..., rootCell, prefix}
 pool → lane     {type:"threshold-root-bound" | "threshold-cancel", ...}
@@ -804,7 +881,20 @@ pool → lane     {type:"stop", id}                // user limit reached; drop t
 pool → UI       {type:"ready", gpu, workers}      // gpu = "on" | "off" | "failed"
                 {type:"result", id, remaining, moves, stats}
                 {type:"error", message}
+lane → pool     {type:"result", id, remaining, moves, edge, stats}  // edge: bypassed the post limiter
+pool.onMergedResult(merged)  // every merge, before the UI limiter: + workerGeneration, analysisId, sequence, elapsedMs
 ```
+
+The `merge` seeds carry the merged lower bound of every root beside its
+line, score and exact flag. A lane replays the line first and then applies
+the bound through `seedRootLowerByCell`, which keeps it monotone and inside
+the local replayable interval; equality with the local score makes the row
+exact. The pool itself recomputes exactness from equality when it merges
+(minimum score, maximum lower), so a proof can be formed from one lane's
+line and another lane's bound. `onMergedResult` is the benchmark observer:
+`sequence` increases per merge within one `analysisId`, `workerGeneration`
+changes on every lane (re)spawn, and `elapsedMs` is the pool's clock since
+the `analyze` message was posted.
 
 `limits` carries the user's optional stop conditions from the settings dialog:
 `{stopOnZero, maxTimeMs, maxPositions}`, any combination, falsy = unlimited.
@@ -818,13 +908,15 @@ so every lane abandons the job exactly like a position change.
 
 `resourcePercent` / `gpuResourcePercent` carry the engine's per-processor
 **utilization** settings (a 1%-step slider beside each processor checkbox):
-**CPU** (default 1) is the share of the machine the CPU-search lanes may keep
+**CPU** (default 10) is the share of the machine the CPU-search lanes may keep
 busy, **GPU** (default 15) the share of the GPU device. 0 turns that
 processor's sustained search off (instant baselines and replay validation
-always run). The default CPU 1% is the whisper mode: one lane paced to
-fullLanes-worth of 1% (e.g. 16% of a single lane on a 16-lane machine, a few
-hundred k n/s) that still walks the full schedule, so the GPU pump carries
-the sustained sampling while exact proofs keep landing at minimal speed. Pace sleeps
+always run). The default CPU 10% becomes `round(fullLanes × 0.10)` lanes
+running flat out (two lanes on a 16-lane machine), so exact proofs land at
+full per-lane speed while the GPU pump carries the sustained sampling; the
+1% setting remains the whisper mode: one lane paced to fullLanes-worth of 1%
+(16% of a single lane on a 16-lane machine, a few hundred k n/s) that still
+walks the full schedule. Pace sleeps
 race the job-change wake, so even the multi-second idles whisper mode owes
 (caps `PACE_MAX_IDLE_MS`/`GPU_PACE_MAX_IDLE_MS`) never delay a new position,
 stop, or live throttle change. A processor searches only when its checkbox is
@@ -1028,10 +1120,21 @@ npm run test:gpu          # pure GPU profile/packing/counter helpers only
 npm run test:settings     # platform defaults + suggested-move selection
 npm run bench:engine      # fixed beam-throughput and exact-proof corpus
 npm run bench:engine:hard # deterministic >100 s baseline tails; all-root JSON results
+npm run bench:pareto      # proof-pareto-v2 harness, canonical work profile (see docs/BENCHMARKS.md)
+npm run bench:pareto:latency # the same harness, production latency profile
+npm run test:pareto       # milestone latch and journal recovery checks
 npm run tune:engine       # evaluation weight grid search
 npm run serve             # serve repository root at http://localhost:8123/
 node tools/engine.e2e.mjs [--shot]   # headless end-to-end against the served game
 ```
+
+`tools/engine.pareto.bench.mjs` serves one or more build roots itself, builds
+a pinned pool inside a blank page, latches the first proven zero and the first
+all-moves proof from `onMergedResult` (replaying every accepted line through
+`board.js` in `tools/engine.pareto.latch.mjs`), and journals
+`docs/pareto/runs/*.jsonl`; `tools/engine.pareto.compare.mjs` applies the
+release gate to two builds. `docs/ENGINE_IMPROVEMENT_LOG.md` records every
+measured change.
 
 The four committed binaries are each about 16 KB on disk:
 `engine.wasm`, `engine-scalar.wasm`, `engine-lane.wasm` and
@@ -1118,8 +1221,8 @@ the former unbounded heap-starvation tail is gone.
 ## 11. Limitations and future directions
 
 * **Exact-proof memory is deliberate**: the 2^23 value memo raises the
-  primary worker's initial WASM linear memory from about 74 MiB to 178 MiB;
-  each 2^20-entry compact satellite is about 46 MiB. The automatic lane/memory
+  primary worker's initial WASM linear memory to about 157 MiB;
+  each 2^22-entry compact satellite is about 93 MiB. The automatic lane/memory
   policy is conservative but necessarily heuristic because browser capability
   values are rounded. Forcing too many workers can create memory pressure. The hard
   corpus showed a sharp cache-capacity cliff at 2^22 entries; a 6.3 M-entry
@@ -1142,6 +1245,20 @@ the former unbounded heap-starvation tail is gone.
   analysis (Section 6). True beam
   pondering (searching the expected child while the player thinks) is the next
   step up.
+* **Parallel proof work scales badly on compact positions**: the
+  `proof-pareto-v2` baseline (`docs/ENGINE_IMPROVEMENT_LOG.md`) measured the
+  16-lane pool needing 880 M CPU positions and 25 s to prove the move-16 DA
+  case that one lane proves in 38.8 M positions and about 15 s; the other
+  critical cases reach the all-moves proof no faster with sixteen lanes than
+  with one. Coordinated fixed-prefix tasks of the same root run on different
+  lanes with separate, compact value tables, so deep transpositions are
+  re-searched per lane and certificates are evicted. Lane count should not be
+  treated as proof throughput below the exact gate; see the improvement log
+  for the measured scaling curve and the remaining options (task locality by
+  root, larger satellite tables, fewer lanes in the proof band).
+* **Partitioned greedy setup is not worth a barrier**: `setBoard` costs
+  0.47 ms on a full board and 0.05 ms on the critical cases (measured), so
+  duplicating it per lane is cheaper than any cross-lane exchange.
 * **Parallelism is mostly root-level**: bounded second- and third-ply virtual
   contexts are distributed across lanes, and the positive threshold solver is
   the exception that redistributes a pool-coordinated, exact-board-deduplicated

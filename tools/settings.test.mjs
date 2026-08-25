@@ -19,7 +19,7 @@ assert.equal(isMobilePlatform({
 const engineDefaults = {
     engineUseCpu: true,
     engineUseGpu: true,
-    engineCpuResourcePercent: 1,
+    engineCpuResourcePercent: 10,
     engineGpuResourcePercent: 15,
     engineStopOnZero: false,
     engineMaxTimeEnabled: false,
@@ -61,8 +61,8 @@ const engineOf = (value) => {
 };
 assert.deepEqual(engineOf({ engineUseCpu: false, engineUseGpu: true }),
     { ...engineDefaults, engineUseCpu: false });
-// GPU off keeps the 1%-default CPU searching — no snap needed; both-off still
-// forces the CPU checkbox back on (whisper share already nonzero)
+// GPU off keeps the 10%-default CPU searching — no snap needed; both-off still
+// forces the CPU checkbox back on (default share already nonzero)
 assert.deepEqual(engineOf({ engineUseCpu: true, engineUseGpu: false }),
     { ...engineDefaults, engineUseGpu: false });
 assert.deepEqual(engineOf({ engineUseCpu: false, engineUseGpu: false }),
@@ -89,10 +89,10 @@ assert.equal(engineOf({ engineMaxPositionsM: 2.6 }).engineMaxPositionsM, 3);
 assert.equal(engineOf({ engineMaxPositionsM: 1e9 }).engineMaxPositionsM, 1000000);
 assert.equal(engineOf({ engineMaxPositionsM: "junk" }).engineMaxPositionsM, 1000);
 
-// per-processor resource shares: CPU defaults to the 1% whisper mode (exact
-// proofs at minimal speed), GPU to 15; 0 = off, nonzero values keep a 1..100
-// band, junk falls to the default
-assert.equal(engineOf({}).engineCpuResourcePercent, 1);
+// per-processor resource shares: CPU defaults to 10% (two of sixteen lanes
+// flat out), GPU to 15; 0 = off, nonzero values keep a 1..100 band, junk
+// falls to the default
+assert.equal(engineOf({}).engineCpuResourcePercent, 10);
 assert.equal(engineOf({}).engineGpuResourcePercent, 15);
 assert.equal(engineOf({ engineCpuResourcePercent: 50 }).engineCpuResourcePercent, 50);
 assert.equal(engineOf({ engineGpuResourcePercent: "35" }).engineGpuResourcePercent, 35);
@@ -104,11 +104,11 @@ assert.equal(engineOf({ engineGpuResourcePercent: 250 }).engineGpuResourcePercen
 assert.equal(engineOf({ engineGpuResourcePercent: Number.NaN }).engineGpuResourcePercent, 15);
 assert.equal(engineOf({ engineGpuResourcePercent: "junk" }).engineGpuResourcePercent, 15);
 
-// zeroing the GPU share leaves the whisper-default CPU searching; snapping to
+// zeroing the GPU share leaves the default CPU share searching; snapping to
 // the fallback happens only when the CPU share is explicitly 0 as well
 const gpuZeroed = engineOf({ engineGpuResourcePercent: 0 });
 assert.equal(gpuZeroed.engineGpuResourcePercent, 0);
-assert.equal(gpuZeroed.engineCpuResourcePercent, 1);
+assert.equal(gpuZeroed.engineCpuResourcePercent, 10);
 assert.equal(gpuZeroed.engineUseCpu, true);
 const bothZeroed = engineOf({ engineCpuResourcePercent: 0, engineGpuResourcePercent: 0 });
 assert.equal(bothZeroed.engineCpuResourcePercent, 20);

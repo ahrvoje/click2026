@@ -147,8 +147,25 @@ const EX_LINE = new StaticArray<u8>(LINE_MAX);
 const EX_PREFIX_MOVES = new StaticArray<u8>(LINE_MAX);
 const EX_CHILD_LOWER = new StaticArray<u8>(EXACT_STACK * MAX_ROOTS);
 const EX_REMAINING = new StaticArray<u8>(EXACT_STACK);
-const TT_KEY = new StaticArray<u64>(TT_CAP);
-const TT_STAMP = new StaticArray<u32>(TT_CAP);
+// Seen-table entries are 16 bytes (key u64, stamp u32, pad), so a four-way
+// bucket is one 64-byte cache line and a probe costs one miss, not two.
+const TT_ENTRY: usize = 16;
+const TT_RAW = new StaticArray<u8>(TT_CAP * 16 + 64);
+const ttBase: usize = (changetype<usize>(TT_RAW) + 63) & ~<usize>63;
+
+// @ts-ignore
+@inline
+function ttKeyAt(at: i32): u64 { return load<u64>(ttBase + <usize>at * TT_ENTRY); }
+// @ts-ignore
+@inline
+function ttStampAt(at: i32): u32 { return load<u32>(ttBase + <usize>at * TT_ENTRY, 8); }
+// @ts-ignore
+@inline
+function setTtEntry(at: i32, key: u64, stamp: u32): void {
+    const entry = ttBase + <usize>at * TT_ENTRY;
+    store<u64>(entry, key);
+    store<u32>(entry, stamp, 8);
+}
 
 // ---------------------------------------------------------------------------
 // tiny utils
@@ -934,6 +951,41 @@ function setNxtRemaining(i: i32, remaining: i32): void {
 // root move bookkeeping
 // ---------------------------------------------------------------------------
 
+// Monotone result revision: advanced whenever a root's replayable score
+// decreases, its sound lower bound rises, or it becomes exact. The worker
+// compares it with the revision of its last posted snapshot, so a proof edge
+// can bypass the ordinary post limiter without rescanning the whole table.
+let resultVersion: u32 = 0;
+// Rejected exact claims (a value below the sound lower bound or without a
+// replayable line at that value). Diagnostic only: sound code never counts.
+let exactContradictions: u32 = 0;
+
+export function getResultVersion(): u32 {
+    return resultVersion;
+}
+
+export function getExactContradictions(): u32 {
+    return exactContradictions;
+}
+
+// The only writer of ROOT_EXACT. A root is exact exactly when its replayable
+// score equals its sound lower bound, so every proof path lands here with the
+// value it proved and the row keeps `exact => lower == best` locally, not
+// only after the pool normalizes it. A claim below the lower bound or off the
+// replayable score is a contradiction: refuse it, never clamp it.
+function markRootExactValue(k: i32, value: i32): bool {
+    if (unchecked(ROOT_BEST[k]) != value || <i32>unchecked(ROOT_LOWER[k]) > value) {
+        exactContradictions++;
+        return false;
+    }
+    if (<i32>unchecked(ROOT_LOWER[k]) < value) unchecked(ROOT_LOWER[k] = <u8>value);
+    if (!unchecked(ROOT_EXACT[k])) {
+        unchecked(ROOT_EXACT[k] = 1);
+        resultVersion++;
+    }
+    return true;
+}
+
 // ROOT_BEST is always backed by a replayable line. If it meets the admissible
 // permanent-cell bound of that root child, the two bounds coincide and the move
 // is proven without enumerating its subtree (in particular, every clear is
@@ -942,8 +994,22 @@ function setNxtRemaining(i: i32, remaining: i32): void {
 @inline
 function maybeMarkRootExact(root: i32): void {
     if (unchecked(ROOT_BEST[root]) == <i32>unchecked(ROOT_LOWER[root])) {
-        unchecked(ROOT_EXACT[root] = 1);
+        markRootExactValue(root, unchecked(ROOT_BEST[root]));
     }
+}
+
+// ROOT_BEST[k] and its line were just lowered by a replayable line.
+function rootScoreImproved(k: i32): void {
+    resultVersion++;
+    maybeMarkRootExact(k);
+}
+
+// A sound proof raised the root child's lower bound; bounds only ever rise.
+function raiseRootLower(k: i32, lower: i32): void {
+    if (lower <= <i32>unchecked(ROOT_LOWER[k])) return;
+    unchecked(ROOT_LOWER[k] = <u8>lower);
+    resultVersion++;
+    maybeMarkRootExact(k);
 }
 
 // materialize the move line ending with (parentEdge, lastMove) into ROOT_LINES[root]
@@ -972,7 +1038,7 @@ function reportTerminal(root: i32, final: i32, parentEdge: u32, lastMove: i32): 
     if (final < unchecked(ROOT_BEST[root])) {
         unchecked(ROOT_BEST[root] = final);
         recordLine(root, parentEdge, lastMove);
-        maybeMarkRootExact(root);
+        rootScoreImproved(root);
     }
 }
 
@@ -1007,15 +1073,16 @@ function greedyContinue(root: i32, len: i32): bool {
         unchecked(ROOT_BEST[root] = final);
         unchecked(ROOT_LINE_LEN[root] = <u8>len);
         memory.copy(pu8(ROOT_LINES) + <usize>(root * LINE_MAX), pu8(PLAYOUT_LINE), len);
-        maybeMarkRootExact(root);
+        rootScoreImproved(root);
     }
     return moved;
 }
 
-// PLAYOUT_BOARD holds the child board after the root move on entry.
+// PLAYOUT_BOARD holds the child board after the root move on entry. A child
+// without any move is terminal: its remaining count is its exact value.
 function greedyRollout(root: i32): void {
     unchecked(PLAYOUT_LINE[0] = unchecked(ROOT_REP[root]));
-    if (!greedyContinue(root, 1)) unchecked(ROOT_EXACT[root] = 1);
+    if (!greedyContinue(root, 1)) markRootExactValue(root, unchecked(ROOT_BEST[root]));
 }
 
 // ---------------------------------------------------------------------------
@@ -1053,6 +1120,8 @@ export function setBoard(): i32 {
     consumeExactPrefix();
     vsActive = false;
     vsPaused = false;
+    valueSolvedRoot = -1;
+    valueSolvedValue = -1;
     cancelThreshold();
     layerDepth = 0;
     passWidth = 0;
@@ -1127,8 +1196,8 @@ function reportPrefixTerminal(k: i32, prefixLen: i32, bd: usize): void {
         unchecked(ROOT_BEST[k] = final);
         unchecked(ROOT_LINE_LEN[k] = <u8>len);
         memory.copy(pu8(ROOT_LINES) + <usize>(k * LINE_MAX), pu8(PLAYOUT_LINE), len);
+        rootScoreImproved(k);
     }
-    maybeMarkRootExact(k);
 }
 
 // Materialize the board below [root k, IO tail prefix], enumerate its legal
@@ -1179,11 +1248,7 @@ export function probeRootPrefixTable(k: i32, prefixLen: i32): i32 {
         greedyContinue(k, len + 1);
         if (unchecked(ROOT_EXACT[k]) != 0) break;
     }
-    if (prefixLen == 0 && unchecked(ROOT_EXACT[k]) == 0 &&
-        childLower > <i32>unchecked(ROOT_LOWER[k])) {
-        unchecked(ROOT_LOWER[k] = <u8>childLower);
-        maybeMarkRootExact(k);
-    }
+    if (prefixLen == 0 && unchecked(ROOT_EXACT[k]) == 0) raiseRootLower(k, childLower);
     return unchecked(ROOT_BEST[k]);
 }
 
@@ -1752,7 +1817,7 @@ function playoutRootPrefixMode(
             unchecked(ROOT_BEST[k] = minFinal);
             unchecked(ROOT_LINE_LEN[k] = <u8>playoutLastLen);
             memory.copy(pu8(ROOT_LINES) + <usize>(k * LINE_MAX), pu8(PLAYOUT_LINE), playoutLastLen);
-            maybeMarkRootExact(k);
+            rootScoreImproved(k);
         }
     }
 
@@ -1800,7 +1865,7 @@ export function playoutVerify(k: i32, seed: u32, claimed: i32): i32 {
         unchecked(ROOT_BEST[k] = final);
         unchecked(ROOT_LINE_LEN[k] = <u8>playoutLastLen);
         memory.copy(pu8(ROOT_LINES) + <usize>(k * LINE_MAX), pu8(PLAYOUT_LINE), playoutLastLen);
-        maybeMarkRootExact(k);
+        rootScoreImproved(k);
     }
 
     return 1;
@@ -1840,7 +1905,7 @@ export function seedLine(len: i32): i32 {
         unchecked(ROOT_BEST[root] = final);
         unchecked(ROOT_LINE_LEN[root] = <u8>len);
         memory.copy(pu8(ROOT_LINES) + <usize>(root * LINE_MAX), pu8(IO), len);
-        maybeMarkRootExact(root);
+        rootScoreImproved(root);
     }
     return final;
 }
@@ -1851,11 +1916,7 @@ export function seedLine(len: i32): i32 {
 export function seedExactByCell(cell: i32, score: i32): i32 {
     for (let k = 0; k < rootCount; k++) {
         if (<i32>unchecked(ROOT_REP[k]) == cell) {
-            if (unchecked(ROOT_BEST[k]) == score) {
-                unchecked(ROOT_EXACT[k] = 1);
-                return 1;
-            }
-            return 0;
+            return markRootExactValue(k, score) ? 1 : 0;
         }
     }
     return 0;
@@ -1872,8 +1933,7 @@ export function seedRootLowerByCell(cell: i32, lower: i32): i32 {
         if (<i32>unchecked(ROOT_REP[k]) != cell) continue;
         if (lower < <i32>unchecked(ROOT_LOWER[k]) ||
             lower > unchecked(ROOT_BEST[k])) return 0;
-        unchecked(ROOT_LOWER[k] = <u8>lower);
-        maybeMarkRootExact(k);
+        raiseRootLower(k, lower);
         return 1;
     }
     return 0;
@@ -1924,8 +1984,25 @@ let exSeek: bool = false;
 let exSeekTarget: i32 = -1;
 let exPrefixRoot: i32 = -1;
 let exPrefixLen: i32 = 0;
-let exPrefixToken: i32 = 0;
-let exNextPrefixToken: i32 = 0;
+// Exact-operation identity. Every begin sets the scope and root of the new
+// operation and issues a fresh nonzero token; the commit/merge APIs verify
+// the scope and root they are called for and consume the token, so a
+// completed search can never attach its result to another root, be merged
+// through the wrong API, or be merged twice. Threshold/value begins and
+// setBoard reuse the arena and therefore invalidate the generic operation.
+const EX_SCOPE_NONE: i32 = 0;
+const EX_SCOPE_WHOLE: i32 = 1;      // exactBegin: the whole analysis position
+const EX_SCOPE_CHILD: i32 = 2;      // exactBeginChild: branch and bound below root k
+const EX_SCOPE_CHILD_SEEK: i32 = 3; // exactChildSeek: witness seek below root k
+const EX_SCOPE_PREFIX: i32 = 4;     // exactBeginRootPrefixSeek: seek below [k, prefix]
+let exScope: i32 = EX_SCOPE_NONE;
+let exRoot: i32 = -1;
+let exToken: i32 = 0;
+let exNextToken: i32 = 0;
+// The completed value proof that authorizes exactness for a child witness
+// seek: only a seek with the same root and target may mark that root exact.
+let valueSolvedRoot: i32 = -1;
+let valueSolvedValue: i32 = -1;
 let ttStamp: u32 = 0;
 // Whole-position threshold proofs on the primary lane can borrow the much
 // larger value-table key/stamp arrays as a transient seen set. Value entries
@@ -1934,21 +2011,9 @@ let ttStamp: u32 = 0;
 let exUseWideSeen: bool = false;
 let wideSeenStamp: u8 = 146;
 
-function clearExactPrefix(): void {
-    exPrefixRoot = -1;
-    exPrefixLen = 0;
-    exPrefixToken = 0;
-}
-
-function nextExactPrefixToken(): i32 {
-    exNextPrefixToken++;
-    if (exNextPrefixToken <= 0) exNextPrefixToken = 1;
-    return exNextPrefixToken;
-}
-
-// A committed or abandoned forced-prefix seek must not remain eligible for
-// any whole-position/whole-child merge API. Besides clearing its identity,
-// consume the generic exact-search flags and witness that those APIs inspect.
+// A committed or abandoned exact operation must not remain eligible for any
+// merge API. Besides clearing its identity and token, consume the generic
+// exact-search flags and witness that those APIs inspect.
 function consumeExactPrefix(): void {
     exActive = false;
     exDepth = 0;
@@ -1960,7 +2025,35 @@ function consumeExactPrefix(): void {
     exComplete = false;
     exSeek = false;
     exSeekTarget = -1;
-    clearExactPrefix();
+    exPrefixRoot = -1;
+    exPrefixLen = 0;
+    exScope = EX_SCOPE_NONE;
+    exRoot = -1;
+    exToken = 0;
+}
+
+// Starts a fresh generic exact operation: cancels every other arena owner,
+// resets the search state and issues its token. Returns that token.
+function beginExactOperation(scope: i32, root: i32, budget: i32): i32 {
+    consumeExactPrefix();
+    cancelThreshold();
+    vsPaused = false;
+    vsActive = false;
+    exActive = true;
+    exBudget = budget;
+    exScope = scope;
+    exRoot = root;
+    exNextToken++;
+    if (exNextToken <= 0) exNextToken = 1;
+    exToken = exNextToken;
+    ttStamp++;
+    return exToken;
+}
+
+// @ts-ignore
+@inline
+function exactChildOperationFor(k: i32): bool {
+    return (exScope == EX_SCOPE_CHILD || exScope == EX_SCOPE_CHILD_SEEK) && exRoot == k;
 }
 
 let statRemaining: i32 = 0;
@@ -2032,34 +2125,25 @@ function ttSeen(hash: u64): bool {
     let empty = -1;
     for (let way = 0; way < TT_WAYS; way++) {
         const at = base + way;
-        if (unchecked(TT_STAMP[at]) != ttStamp) {
+        if (ttStampAt(at) != ttStamp) {
             if (empty < 0) empty = at;
-        } else if (unchecked(TT_KEY[at]) == hash) {
+        } else if (ttKeyAt(at) == hash) {
             return true;
         }
     }
     const at = empty >= 0 ? empty : base + <i32>((hash >> 48) & <u64>(TT_WAYS - 1));
-    unchecked(TT_STAMP[at] = ttStamp);
-    unchecked(TT_KEY[at] = hash);
+    setTtEntry(at, hash, ttStamp);
     return false;
 }
 
-// starts an exact search on the analysis board; budget = max node expansions
-export function exactBegin(budget: i32): void {
-    consumeExactPrefix();
-    cancelThreshold();
-    vsPaused = false;
-    vsActive = false;
-    exActive = true;
-    exComplete = false;
-    exSeek = false;
-    exBest = NO_SCORE;
-    exBestLen = 0;
-    exHasWitness = false;
-    exNodes = 0;
-    exBudget = budget;
-    exDepth = 0;
-    ttStamp++;
+// Starts an exact search on the analysis board; budget = max node expansions.
+// Returns the operation token (0 for an invalid request).
+export function exactBegin(budget: i32): i32 {
+    if (budget < 0) {
+        consumeExactPrefix();
+        return 0;
+    }
+    const token = beginExactOperation(EX_SCOPE_WHOLE, -1, budget);
     beginWideSeenPass();
 
     // the beam's best-known lines are the starting upper bound
@@ -2072,6 +2156,7 @@ export function exactBegin(budget: i32): void {
     scanExactStats(pu8(ROOT_BOARD));
     strengthenExactStats(pu8(ROOT_BOARD));
     exPush(pu8(ROOT_BOARD), -1);
+    return token;
 }
 
 // runs up to `chunk` expansions; returns:
@@ -2119,6 +2204,13 @@ export function exactStep(chunk: i32): i32 {
             exDepth--;
             continue;
         }
+        // Budget boundary before the next child is copied or counted, as in
+        // the threshold and value solvers: a stopped search never leaves an
+        // applied but unprocessed expansion behind.
+        if (exNodes >= exBudget) {
+            exActive = false;
+            return -2;
+        }
         unchecked(EX_CURSOR[frame] = cursor + 1);
 
         const move = unchecked(EX_REPS[frame * MAX_ROOTS + cursor]);
@@ -2131,11 +2223,6 @@ export function exactStep(chunk: i32): i32 {
         spent++;
         nodesExpanded++;
         exactPositions++;
-
-        if (exNodes > exBudget) {
-            exActive = false;
-            return -2;
-        }
 
         // bound: this subtree cannot beat the best known final
         scanExactStats(child);
@@ -2151,7 +2238,7 @@ export function exactStep(chunk: i32): i32 {
         let forcedMove = -1;
         if (exSeek) {
             const memo = vttLookup(hash);
-            if (memo > exSeekTarget) continue;
+            if (memo > exSeekTarget || vttHitLower > exSeekTarget) continue;
             if (memo == exSeekTarget && vttHitMove != 255) forcedMove = vttHitMove;
         }
         if (ttSeen(hash)) continue;
@@ -2161,44 +2248,31 @@ export function exactStep(chunk: i32): i32 {
     return -1;
 }
 
-// starts an exact search on the child board after root move k, proving (or
+// Starts an exact search on the child board after root move k, proving (or
 // improving) that single move's score; the move's best-known line is the
-// starting upper bound, so the search only explores what could beat it
+// starting upper bound, so the search only explores what could beat it.
+// Returns the operation token (0 for an invalid request).
 export function exactBeginChild(k: i32, budget: i32): i32 {
-    consumeExactPrefix();
-    cancelThreshold();
-    exActive = false;
-    if (k < 0 || k >= rootCount) return 0;
-
-    vsPaused = false;
-    vsActive = false;
-    exActive = true;
-    exComplete = false;
-    exSeek = false;
+    if (k < 0 || k >= rootCount || budget < 0) {
+        consumeExactPrefix();
+        cancelThreshold();
+        return 0;
+    }
+    const token = beginExactOperation(EX_SCOPE_CHILD, k, budget);
     exBest = unchecked(ROOT_BEST[k]);
-    exBestLen = 0;
-    exHasWitness = false;
-    exNodes = 0;
-    exBudget = budget;
-    exDepth = 0;
     exUseWideSeen = false;
-    ttStamp++;
 
     memory.copy(pu8(PLAYOUT_BOARD), pu8(ROOT_BOARD), CELLS);
     applyMove(pu8(PLAYOUT_BOARD), <i32>unchecked(ROOT_REP[k]));
     scanExactStats(pu8(PLAYOUT_BOARD));
     strengthenExactStats(pu8(PLAYOUT_BOARD));
     exPush(pu8(PLAYOUT_BOARD), -1);
-    return 1;
+    return token;
 }
 
-// Commits a constructive terminal found by the current child search. This is
-// safe even when the node budget was exhausted: the line is an upper bound,
-// never an exactness claim. EX_LINE starts in the child position, so prepend
-// the root move. Returns the root's resulting best score.
-export function exactCommitChild(k: i32): i32 {
-    if (exPrefixRoot >= 0 || k < 0 || k >= rootCount) return NO_SCORE;
-
+// EX_LINE starts in the child position: prepend the root move and adopt the
+// witness when it improves the row's replayable score.
+function commitChildWitness(k: i32): void {
     if (exHasWitness && exBest < unchecked(ROOT_BEST[k])) {
         unchecked(ROOT_BEST[k] = exBest);
         unchecked(ROOT_LINES[k * LINE_MAX] = unchecked(ROOT_REP[k]));
@@ -2206,47 +2280,58 @@ export function exactCommitChild(k: i32): i32 {
             unchecked(ROOT_LINES[k * LINE_MAX + 1 + d] = unchecked(EX_LINE[d]));
         }
         unchecked(ROOT_LINE_LEN[k] = <u8>(exBestLen + 1));
-        maybeMarkRootExact(k);
+        rootScoreImproved(k);
     }
+}
 
+// Commits a constructive terminal found by the current child operation for
+// root k. This is safe even when the node budget was exhausted: the line is an
+// upper bound, never an exactness claim. The operation is consumed. Returns
+// the root's resulting best score, or NO_SCORE when no child operation for k
+// is live.
+export function exactCommitChild(k: i32): i32 {
+    if (k < 0 || k >= rootCount || !exactChildOperationFor(k)) return NO_SCORE;
+
+    commitChildWitness(k);
+    consumeExactPrefix();
     return unchecked(ROOT_BEST[k]);
 }
 
-// Merges a completed child search into root k: exhaustive completion proves
-// the move's value in addition to committing any improved witness.
+// Merges a completed child operation for root k. An exhaustive branch and
+// bound proves the move's value. A witness seek proves it only when the value
+// solver already completed the same root at the same value; any other seek
+// commits its replayable witness without claiming exactness. A row whose
+// replayable score disagrees with the completed search is a contradiction
+// and stays unproven. The operation is consumed either way. Returns the
+// proven value, or NO_SCORE when nothing was proven.
 export function exactMergeChild(k: i32): i32 {
-    if (exPrefixRoot >= 0 || !exComplete || k < 0 || k >= rootCount) return NO_SCORE;
+    if (k < 0 || k >= rootCount || !exactChildOperationFor(k) || !exComplete) return NO_SCORE;
 
-    exactCommitChild(k);
-
-    unchecked(ROOT_EXACT[k] = 1);
-    return exBest;
+    commitChildWitness(k);
+    const authorized = exScope == EX_SCOPE_CHILD ||
+        (valueSolvedRoot == k && valueSolvedValue == exBest);
+    const proven = authorized && markRootExactValue(k, exBest);
+    const value = exBest;
+    consumeExactPrefix();
+    return proven ? value : NO_SCORE;
 }
 
-// line seek: like exactBeginChild, but with a known target value — everything
+// Line seek: like exactBeginChild, but with a known target value — everything
 // that cannot reach `target` is pruned, so recovering the optimal line after
 // the value solver is cheap. exactStep completing with `target` means the
-// line was found and recorded (merge with exactMergeChild)
+// line was found and recorded (merge with exactMergeChild). Returns the
+// operation token (0 for an invalid request).
 export function exactChildSeek(k: i32, budget: i32, target: i32): i32 {
-    consumeExactPrefix();
-    cancelThreshold();
-    exActive = false;
-    if (k < 0 || k >= rootCount) return 0;
-
-    vsPaused = false;
-    vsActive = false;
-    exActive = true;
-    exComplete = false;
+    if (k < 0 || k >= rootCount || budget < 0 || target < 0 || target > CELLS) {
+        consumeExactPrefix();
+        cancelThreshold();
+        return 0;
+    }
+    const token = beginExactOperation(EX_SCOPE_CHILD_SEEK, k, budget);
     exSeek = true;
     exSeekTarget = target;
     exBest = target + 1;
-    exBestLen = 0;
-    exHasWitness = false;
-    exNodes = 0;
-    exBudget = budget;
-    exDepth = 0;
     exUseWideSeen = false;
-    ttStamp++;
 
     memory.copy(pu8(PLAYOUT_BOARD), pu8(ROOT_BOARD), CELLS);
     applyMove(pu8(PLAYOUT_BOARD), <i32>unchecked(ROOT_REP[k]));
@@ -2256,7 +2341,7 @@ export function exactChildSeek(k: i32, budget: i32, target: i32): i32 {
     const memo = vttLookup(statHash);
     if (memo == target && vttHitMove != 255) forcedMove = vttHitMove;
     exPush(pu8(PLAYOUT_BOARD), forcedMove);
-    return 1;
+    return token;
 }
 
 // Targeted exact seek below [root k, IO tail prefix]. The returned positive
@@ -2279,21 +2364,13 @@ export function exactBeginRootPrefixSeek(
 
     if (!materializeRootPrefix(k, prefixLen, pu8(PLAYOUT_BOARD))) return 0;
 
-    exActive = true;
-    exComplete = false;
+    const token = beginExactOperation(EX_SCOPE_PREFIX, k, budget);
     exSeek = true;
     exSeekTarget = target;
     exBest = target + 1;
-    exBestLen = 0;
-    exHasWitness = false;
-    exNodes = 0;
-    exBudget = budget;
-    exDepth = 0;
     exUseWideSeen = false;
-    ttStamp++;
     exPrefixRoot = k;
     exPrefixLen = prefixLen;
-    exPrefixToken = nextExactPrefixToken();
     if (prefixLen > 0) memory.copy(pu8(EX_PREFIX_MOVES), pu8(PREFIX_MOVES), prefixLen);
 
     scanExactStats(pu8(PLAYOUT_BOARD));
@@ -2304,14 +2381,14 @@ export function exactBeginRootPrefixSeek(
     const memo = vttLookup(statHash);
     if (memo == target && vttHitMove != 255) forcedMove = vttHitMove;
     exPush(pu8(PLAYOUT_BOARD), forcedMove);
-    return exPrefixToken;
+    return token;
 }
 
 // Commit only the matching live begin token. The full saved prefix is prepended
 // to EX_LINE; IO may have been reused since begin. A stale token is a pure
 // no-op and deliberately leaves a newer live seek intact.
 export function exactCommitRootPrefix(token: i32): i32 {
-    if (token <= 0 || exPrefixToken != token || exPrefixRoot < 0) return NO_SCORE;
+    if (token <= 0 || exScope != EX_SCOPE_PREFIX || exToken != token) return NO_SCORE;
     if (!exHasWitness) {
         consumeExactPrefix();
         return NO_SCORE;
@@ -2334,8 +2411,8 @@ export function exactCommitRootPrefix(token: i32): i32 {
             unchecked(ROOT_LINES[k * LINE_MAX + 1 + exPrefixLen + d] = unchecked(EX_LINE[d]));
         }
         unchecked(ROOT_LINE_LEN[k] = <u8>len);
+        rootScoreImproved(k);
     }
-    maybeMarkRootExact(k);
     const result = unchecked(ROOT_BEST[k]);
     consumeExactPrefix();
     return result;
@@ -2352,18 +2429,19 @@ export function exactBeginRootChildSeek(
 }
 
 export function exactCommitRootChild(k: i32, secondCell: i32): i32 {
-    if (k < 0 || k >= rootCount || exPrefixRoot != k || exPrefixLen != 1 ||
-        secondCell < 0 || secondCell >= CELLS ||
+    if (k < 0 || k >= rootCount || exScope != EX_SCOPE_PREFIX || exPrefixRoot != k ||
+        exPrefixLen != 1 || secondCell < 0 || secondCell >= CELLS ||
         <i32>unchecked(EX_PREFIX_MOVES[0]) != secondCell) {
         return NO_SCORE;
     }
-    return exactCommitRootPrefix(exPrefixToken);
+    return exactCommitRootPrefix(exToken);
 }
 
-// merges a completed exact result into the root table: roots whose best equals
-// the proven optimum are flagged exact; returns the optimum (or NO_SCORE)
+// Merges a completed whole-position exact result into the root table: roots
+// whose best equals the proven optimum are flagged exact. The operation is
+// consumed. Returns the optimum (or NO_SCORE).
 export function exactMerge(): i32 {
-    if (exPrefixRoot >= 0 || !exComplete) return NO_SCORE;
+    if (exScope != EX_SCOPE_WHOLE || !exComplete) return NO_SCORE;
 
     // the proven-optimal line also improves its root move if it is better
     if (exBestLen > 0) {
@@ -2374,6 +2452,7 @@ export function exactMerge(): i32 {
                     unchecked(ROOT_BEST[k] = exBest);
                     unchecked(ROOT_LINE_LEN[k] = <u8>exBestLen);
                     memory.copy(pu8(ROOT_LINES) + <usize>(k * LINE_MAX), pu8(EX_LINE), exBestLen);
+                    rootScoreImproved(k);
                 }
                 break;
             }
@@ -2383,14 +2462,11 @@ export function exactMerge(): i32 {
     // Whole-position completion proves that every root value is at least the
     // global optimum. Persist that shared lower bound so a constructive row at
     // the optimum becomes exact without separately enumerating its child.
-    for (let k = 0; k < rootCount; k++) {
-        if (<i32>unchecked(ROOT_LOWER[k]) < exBest) {
-            unchecked(ROOT_LOWER[k] = <u8>exBest);
-        }
-        maybeMarkRootExact(k);
-    }
+    for (let k = 0; k < rootCount; k++) raiseRootLower(k, exBest);
 
-    return exBest;
+    const value = exBest;
+    consumeExactPrefix();
+    return value;
 }
 
 // ---------------------------------------------------------------------------
@@ -2407,19 +2483,59 @@ export function exactMerge(): i32 {
 // it spent >80% of stores evicting another exact value and re-expanded for
 // more than 100 seconds. The primary lane therefore keeps 2^23 entries. Extra
 // independent lanes use a smaller table: their job is diversified beam/root
-// work, and duplicating the primary's 96 MiB memo would make phones and
-// notebooks unsafe. ENGINE_LITE is supplied at build time through asc --use.
-// Satellites also run the threshold proof described below. One million
-// entries is the smallest useful completed-state memo on hard positive
-// endgames; the primary retains eight million entries.
-const VTT_CAP: i32 = ENGINE_LITE != 0 ? 1 << 20 : 1 << 23;
+// work, and duplicating the primary's memo on every lane would make phones
+// and notebooks unsafe. ENGINE_LITE is supplied at build time through asc
+// --use. Satellites also run the threshold proof described below, and since
+// coordinated tasks are owned by their root's lane, one satellite proves a
+// whole root subtree: four million entries (a 1 M-entry table thrashed there
+// and left a 16-lane pool no faster than one lane; see the improvement log).
+// The primary retains eight million entries.
+const VTT_CAP: i32 = ENGINE_LITE != 0 ? 1 << 22 : 1 << 23;
 const VTT_WAYS: i32 = 4;
 const VTT_SETS: i32 = VTT_CAP / VTT_WAYS;
 const VTT_SET_MASK: i32 = VTT_SETS - 1;
-const VTT_KEY = new StaticArray<u64>(VTT_CAP);
-const VTT_DATA = new StaticArray<u16>(VTT_CAP); // low byte value, high byte best move (255 terminal)
-const VTT_STAMP = new StaticArray<u8>(VTT_CAP); // 0 empty, 1 occupied
-const VTT_REMAINING = new StaticArray<u8>(VTT_CAP);
+// One 16-byte entry per slot: key u64, data u16 (low byte value, high byte
+// best move, 255 terminal), stamp u8 (0 empty, 1 exact, 2..146 certificate,
+// 147+ transient seen), remaining u8, generation u8, pad. A four-way bucket
+// is therefore one aligned 64-byte cache line: every probe and store pays
+// one memory miss instead of one per split array.
+const VTT_ENTRY: usize = 16;
+const VTT_RAW = new StaticArray<u8>(VTT_CAP * 16 + 64);
+const vttBase: usize = (changetype<usize>(VTT_RAW) + 63) & ~<usize>63;
+
+// @ts-ignore
+@inline
+function vttEntry(at: i32): usize { return vttBase + <usize>at * VTT_ENTRY; }
+// @ts-ignore
+@inline
+function vttKeyAt(at: i32): u64 { return load<u64>(vttEntry(at)); }
+// @ts-ignore
+@inline
+function vttDataAt(at: i32): u16 { return load<u16>(vttEntry(at), 8); }
+// @ts-ignore
+@inline
+function vttStampAt(at: i32): u8 { return load<u8>(vttEntry(at), 10); }
+// @ts-ignore
+@inline
+function vttRemainingAt(at: i32): u8 { return load<u8>(vttEntry(at), 11); }
+// @ts-ignore
+@inline
+function vttGenAt(at: i32): u8 { return load<u8>(vttEntry(at), 12); }
+// @ts-ignore
+@inline
+function setVttKey(at: i32, key: u64): void { store<u64>(vttEntry(at), key); }
+// @ts-ignore
+@inline
+function setVttData(at: i32, data: u16): void { store<u16>(vttEntry(at), data, 8); }
+// @ts-ignore
+@inline
+function setVttStamp(at: i32, stamp: u8): void { store<u8>(vttEntry(at), stamp, 10); }
+// @ts-ignore
+@inline
+function setVttRemaining(at: i32, remaining: u8): void { store<u8>(vttEntry(at), remaining, 11); }
+// @ts-ignore
+@inline
+function setVttGen(at: i32, gen: u8): void { store<u8>(vttEntry(at), gen, 12); }
 // Analysis generation of the last store or hit. Entries persist across
 // positions by design, but an entry no earlier position ever reused must not
 // crowd out the live analysis: certificates could not be stored at all in
@@ -2427,14 +2543,13 @@ const VTT_REMAINING = new StaticArray<u8>(VTT_CAP);
 // rotation retained no progress and re-expanded the same subtrees forever on
 // a sequentially played game. Ages saturate at the u8 wrap distance; an alias
 // merely delays one eviction and can never make a lookup unsound.
-const VTT_GEN = new StaticArray<u8>(VTT_CAP);
 let vttGeneration: i32 = 0;
 
 // Age of a persistent entry in analysis generations, 0 = touched during the
 // current position's analysis.
 // @inline
 function vttAge(at: i32): i32 {
-    return (vttGeneration - <i32>unchecked(VTT_GEN[at])) & 255;
+    return (vttGeneration - <i32>vttGenAt(at)) & 255;
 }
 const EX_MIN = new StaticArray<i32>(EXACT_STACK);
 const EX_BEST_MOVE = new StaticArray<u8>(EXACT_STACK);
@@ -2463,7 +2578,7 @@ function beginWideSeenPass(): void {
     wideSeenStamp++;
     if (wideSeenStamp < 147) {
         for (let at = 0; at < VTT_CAP; at++) {
-            if (unchecked(VTT_STAMP[at]) >= 147) unchecked(VTT_STAMP[at] = 0);
+            if (vttStampAt(at) >= 147) setVttStamp(at, 0);
         }
         wideSeenStamp = 147;
     }
@@ -2474,11 +2589,11 @@ function wideTtSeen(hash: u64): bool {
     let empty = -1;
     for (let way = 0; way < VTT_WAYS; way++) {
         const at = base + way;
-        const stamp = unchecked(VTT_STAMP[at]);
+        const stamp = vttStampAt(at);
         if (stamp == 0 || (stamp >= 147 && stamp != wideSeenStamp)) {
             if (empty < 0) empty = at;
         }
-        if (stamp == wideSeenStamp && unchecked(VTT_KEY[at]) == hash) {
+        if (stamp == wideSeenStamp && vttKeyAt(at) == hash) {
             return true;
         }
     }
@@ -2486,23 +2601,53 @@ function wideTtSeen(hash: u64): bool {
     // one traversal. Failing open merely re-expands this state.
     if (empty < 0) return false;
     const at = empty;
-    unchecked(VTT_STAMP[at] = wideSeenStamp);
-    unchecked(VTT_KEY[at] = hash);
+    setVttStamp(at, wideSeenStamp);
+    setVttKey(at, hash);
     return false;
 }
 
+// Stamp 2..146 is a threshold certificate `value > stamp - 2`, i.e. a sound
+// lower bound of stamp - 1. Shared by every consumer of the stamp format.
+// @ts-ignore
+@inline
+function certificateLower(stamp: i32): i32 {
+    return stamp - 1;
+}
+
+// Strongest reusable certificate lower bound met by the last probe, -1 when
+// the bucket holds none for that key. Exact entries take precedence: the
+// probe scans the whole bucket, so a stale certificate beside an exact value
+// can never hide the value.
+let vttHitLower: i32 = -1;
+let vttCertificateHits: u32 = 0;
+
+// One bucket probe for both entry kinds. Returns the exact value (vttHitMove
+// holds its policy move) or -1; vttHitLower reports the certificate.
+// Transient wide-seen stamps (147+) are never consumed as proof.
 function vttLookup(hash: u64): i32 {
+    vttHitMove = -1;
+    vttHitLower = -1;
     const base = <i32>(hash & <u64>VTT_SET_MASK) * VTT_WAYS;
+    let exact = -1;
     for (let way = 0; way < VTT_WAYS; way++) {
         const at = base + way;
-        if (unchecked(VTT_STAMP[at]) == 1 && unchecked(VTT_KEY[at]) == hash) {
-            const data = unchecked(VTT_DATA[at]);
+        if (vttKeyAt(at) != hash) continue;
+        const stamp = <i32>vttStampAt(at);
+        if (stamp == 1) {
+            const data = vttDataAt(at);
+            exact = <i32>(data & 255);
             vttHitMove = <i32>(data >> 8);
-            unchecked(VTT_GEN[at] = <u8>vttGeneration); // reused: keep it live
-            return <i32>(data & 255);
+            setVttGen(at, <u8>vttGeneration); // reused: keep it live
+        } else if (stamp >= 2 && stamp <= 146 && certificateLower(stamp) > vttHitLower) {
+            vttHitLower = certificateLower(stamp);
+            setVttGen(at, <u8>vttGeneration);
         }
     }
-    return -1;
+    return exact;
+}
+
+export function getVttCertificateHits(): u32 {
+    return vttCertificateHits;
 }
 
 function vttStore(hash: u64, value: i32, move: i32, remaining: i32): void {
@@ -2517,16 +2662,16 @@ function vttStore(hash: u64, value: i32, move: i32, remaining: i32): void {
     let victimRemaining = 255;
     for (let way = 0; way < VTT_WAYS; way++) {
         const probe = base + way;
-        const stamp = unchecked(VTT_STAMP[probe]);
+        const stamp = vttStampAt(probe);
         if (stamp == 0 || stamp >= 147) {
             if (free < 0) free = probe;
             continue;
         }
-        if (unchecked(VTT_KEY[probe]) == hash) {
+        if (vttKeyAt(probe) == hash) {
             sameKey = probe;
             break;
         }
-        const keptRemaining = <i32>unchecked(VTT_REMAINING[probe]);
+        const keptRemaining = <i32>vttRemainingAt(probe);
         if (keptRemaining > rootRemaining) {
             // Remaining counts only ever shrink, so an entry above the
             // current analysis root's count can never be looked up again.
@@ -2558,11 +2703,11 @@ function vttStore(hash: u64, value: i32, move: i32, remaining: i32): void {
         deadEntry >= 0 ? deadEntry :
         stale >= 0 ? stale :
         liveCert >= 0 ? liveCert : victim;
-    unchecked(VTT_STAMP[at] = 1);
-    unchecked(VTT_KEY[at] = hash);
-    unchecked(VTT_DATA[at] = <u16>(value | (move << 8)));
-    unchecked(VTT_REMAINING[at] = <u8>remaining);
-    unchecked(VTT_GEN[at] = <u8>vttGeneration);
+    setVttStamp(at, 1);
+    setVttKey(at, hash);
+    setVttData(at, <u16>(value | (move << 8)));
+    setVttRemaining(at, <u8>remaining);
+    setVttGen(at, <u8>vttGeneration);
 }
 
 // ---------------------------------------------------------------------------
@@ -2627,24 +2772,13 @@ let thresholdForcedMove: i32 = -1;
 // at/below target supplies a policy move for witness-first ordering.
 function thresholdMemoDead(hash: u64, target: i32): bool {
     thresholdForcedMove = -1;
-    const base = <i32>(hash & <u64>VTT_SET_MASK) * VTT_WAYS;
-    for (let way = 0; way < VTT_WAYS; way++) {
-        const at = base + way;
-        const stamp = <i32>unchecked(VTT_STAMP[at]);
-        if (unchecked(VTT_KEY[at]) != hash) continue;
-        if (stamp == 1) {
-            const data = unchecked(VTT_DATA[at]);
-            unchecked(VTT_GEN[at] = <u8>vttGeneration); // reused: keep it live
-            if (<i32>(data & 255) > target) return true;
-            thresholdForcedMove = <i32>(data >> 8);
-            return false;
-        }
-        if (stamp >= 2 && stamp <= 146 && stamp - 2 >= target) {
-            unchecked(VTT_GEN[at] = <u8>vttGeneration);
-            return true;
-        }
+    const exact = vttLookup(hash);
+    if (exact >= 0) {
+        if (exact > target) return true;
+        thresholdForcedMove = vttHitMove;
+        return false;
     }
-    return false;
+    return vttHitLower > target;
 }
 
 function thresholdStoreCertificate(hash: u64, target: i32, remaining: i32): void {
@@ -2655,19 +2789,21 @@ function thresholdStoreCertificate(hash: u64, target: i32, remaining: i32): void
     let staleAge = 0;
     let victim = -1;
     let victimRemaining = 255;
+    let shallowValue = -1;
+    let shallowValueRemaining = 255;
     const wanted = target + 2;
 
     for (let way = 0; way < VTT_WAYS; way++) {
         const probe = base + way;
-        const stamp = <i32>unchecked(VTT_STAMP[probe]);
-        if (stamp != 0 && unchecked(VTT_KEY[probe]) == hash) {
+        const stamp = <i32>vttStampAt(probe);
+        if (stamp != 0 && vttKeyAt(probe) == hash) {
             if (stamp == 1) return; // an exact value is strictly stronger
             if (stamp >= 2 && stamp <= 146) {
-                if (stamp < wanted) unchecked(VTT_STAMP[probe] = <u8>wanted);
-                if (<i32>unchecked(VTT_REMAINING[probe]) < remaining) {
-                    unchecked(VTT_REMAINING[probe] = <u8>remaining);
+                if (stamp < wanted) setVttStamp(probe, <u8>wanted);
+                if (<i32>vttRemainingAt(probe) < remaining) {
+                    setVttRemaining(probe, <u8>remaining);
                 }
-                unchecked(VTT_GEN[probe] = <u8>vttGeneration);
+                setVttGen(probe, <u8>vttGeneration);
                 return;
             }
         }
@@ -2675,7 +2811,7 @@ function thresholdStoreCertificate(hash: u64, target: i32, remaining: i32): void
             at = probe;
             continue;
         }
-        if (<i32>unchecked(VTT_REMAINING[probe]) > rootRemaining) {
+        if (<i32>vttRemainingAt(probe) > rootRemaining) {
             // Unreachable from the current analysis root (see vttStore):
             // stale values and certificates from earlier positions must not
             // block the live position's certificates — rotation-based
@@ -2692,25 +2828,35 @@ function thresholdStoreCertificate(hash: u64, target: i32, remaining: i32): void
             staleAge = age;
             stale = probe;
         } else if (age == 0 && stamp >= 2 && stamp <= 146) {
-            const keptRemaining = <i32>unchecked(VTT_REMAINING[probe]);
+            const keptRemaining = <i32>vttRemainingAt(probe);
             if (keptRemaining < victimRemaining) {
                 victimRemaining = keptRemaining;
                 victim = probe;
             }
+        } else if (age == 0 && stamp == 1) {
+            const keptRemaining = <i32>vttRemainingAt(probe);
+            if (keptRemaining < shallowValueRemaining) {
+                shallowValueRemaining = keptRemaining;
+                shallowValue = probe;
+            }
         }
     }
 
-    // Preserve buckets containing four exact values of the current analysis.
-    // As with every cache miss, declining to store causes only safe
-    // re-expansion.
+    // A bucket holding four live exact values still accepts a certificate
+    // that roots a larger sub-DAG than the shallowest of them: the same depth
+    // preference as vttStore. Refusing every such store left a threshold
+    // solver that runs after the value solver without any memory of failed
+    // subtrees, re-expanding them without bound. A shallow value is cheap to
+    // recompute; declining is otherwise still a safe re-expansion.
     if (at < 0) at = deadEntry;
     if (at < 0) at = stale;
     if (at < 0) at = victim;
+    if (at < 0 && shallowValue >= 0 && shallowValueRemaining < remaining) at = shallowValue;
     if (at < 0) return;
-    unchecked(VTT_KEY[at] = hash);
-    unchecked(VTT_STAMP[at] = <u8>wanted);
-    unchecked(VTT_REMAINING[at] = <u8>remaining);
-    unchecked(VTT_GEN[at] = <u8>vttGeneration);
+    setVttKey(at, hash);
+    setVttStamp(at, <u8>wanted);
+    setVttRemaining(at, <u8>remaining);
+    setVttGen(at, <u8>vttGeneration);
 }
 
 function thresholdCapture(score: i32): void {
@@ -2939,8 +3085,8 @@ export function thresholdMerge(): i32 {
                         unchecked(EX_LINE[d]));
                 }
                 unchecked(ROOT_LINE_LEN[k] = <u8>len);
+                rootScoreImproved(k);
             }
-            maybeMarkRootExact(k);
         } else if (tsFoundLen > 0) {
             const first = unchecked(EX_LINE[0]);
             for (let k = 0; k < rootCount; k++) {
@@ -2950,8 +3096,8 @@ export function thresholdMerge(): i32 {
                     unchecked(ROOT_LINE_LEN[k] = <u8>tsFoundLen);
                     memory.copy(pu8(ROOT_LINES) + <usize>(k * LINE_MAX),
                         pu8(EX_LINE), tsFoundLen);
+                    rootScoreImproved(k);
                 }
-                maybeMarkRootExact(k);
                 break;
             }
         }
@@ -2964,12 +3110,7 @@ export function thresholdMerge(): i32 {
     if (tsPrefixLen >= 0) return lower;
     const firstRoot = tsRoot >= 0 ? tsRoot : 0;
     const lastRoot = tsRoot >= 0 ? tsRoot + 1 : rootCount;
-    for (let k = firstRoot; k < lastRoot; k++) {
-        if (<i32>unchecked(ROOT_LOWER[k]) < lower) {
-            unchecked(ROOT_LOWER[k] = <u8>lower);
-        }
-        maybeMarkRootExact(k);
-    }
+    for (let k = firstRoot; k < lastRoot; k++) raiseRootLower(k, lower);
     return lower;
 }
 
@@ -2987,6 +3128,14 @@ function vsPush(bd: usize, cutoff: i32, inheritedLower: i32, parentRemaining: i3
     const hash = statHash;
     const memo = vttLookup(hash);
     if (memo >= 0) return memo;
+    // A threshold certificate for this exact state is a sound lower bound:
+    // it raises the frame bound (and its children's inherited bound), never
+    // an upper bound, and may already make the state a skippable sibling.
+    if (vttHitLower > statLower) {
+        statLower = vttHitLower;
+        vttCertificateHits++;
+        if (cutoff != NO_SCORE && statLower >= cutoff) return CELLS + 1;
+    }
 
     const frame = vsDepth;
     const frameBd = pu8(EX_BOARDS) + <usize>(frame * CELLS);
@@ -3007,7 +3156,7 @@ function vsPush(bd: usize, cutoff: i32, inheritedLower: i32, parentRemaining: i3
                 unchecked(ROOT_LINES[root * LINE_MAX + 1 + d] = unchecked(EX_MOVE[d]));
             }
             unchecked(ROOT_LINE_LEN[root] = <u8>(vsDepth + 1));
-            maybeMarkRootExact(root);
+            rootScoreImproved(root);
         }
         vttStore(hash, value, 255, statRemaining);
         return value;
@@ -3068,6 +3217,10 @@ export function vsBegin(k: i32, budget: i32): i32 {
     const immediate = vsPush(pu8(PLAYOUT_BOARD), NO_SCORE,
         <i32>unchecked(ROOT_LOWER[k]), 0);
     vsActive = immediate < 0;
+    if (immediate >= 0) {
+        valueSolvedRoot = k;
+        valueSolvedValue = immediate;
+    }
     return immediate;
 }
 
@@ -3128,6 +3281,8 @@ export function vsStep(chunk: i32): i32 {
             if (vsDepth == 0) {
                 vsActive = false;
                 vsPaused = false;
+                valueSolvedRoot = vsPausedRoot;
+                valueSolvedValue = value;
                 return value;
             }
             if (value < unchecked(EX_MIN[vsDepth - 1])) {
@@ -3166,10 +3321,9 @@ export function vsBuildLine(k: i32, target: i32): i32 {
                 unchecked(ROOT_BEST[k] = target);
                 unchecked(ROOT_LINE_LEN[k] = <u8>len);
                 memory.copy(pu8(ROOT_LINES) + <usize>(k * LINE_MAX), pu8(PLAYOUT_LINE), len);
+                rootScoreImproved(k);
             }
-            if (unchecked(ROOT_BEST[k]) != target) return 0;
-            unchecked(ROOT_EXACT[k] = 1);
-            return 1;
+            return markRootExactValue(k, target) ? 1 : 0;
         }
 
         if (len >= LINE_MAX || applyMove(pu8(PLAYOUT_BOARD), move) == 0) return 0;
@@ -3294,6 +3448,31 @@ export function testLowerBound(): i32 {
 // admissible result with brute-force game values on complete small domains.
 export function testPotentialLowerBound(): i32 {
     return potentialRemovalLower(pu8(IO));
+}
+
+// Value-table hooks for the Node suite: write one raw entry into `way` of the
+// IO board's bucket (keyXor flips high key bits, keeping the bucket while
+// changing the key) and report the unified probe for the IO board.
+export function testVttInject(way: i32, keyXor: u32, stamp: i32, value: i32, move: i32): void {
+    const hash = boardHash(pu8(IO)) ^ (<u64>keyXor << 32);
+    const at = <i32>(hash & <u64>VTT_SET_MASK) * VTT_WAYS + (way & (VTT_WAYS - 1));
+    setVttKey(at, hash);
+    setVttStamp(at, <u8>stamp);
+    setVttData(at, <u16>(value | (move << 8)));
+    setVttRemaining(at, <u8>boardRemaining(pu8(IO)));
+    setVttGen(at, <u8>vttGeneration);
+}
+
+export function testVttProbe(): i32 {
+    return vttLookup(boardHash(pu8(IO)));
+}
+
+export function testVttHitLower(): i32 {
+    return vttHitLower;
+}
+
+export function testVttHitMove(): i32 {
+    return vttHitMove;
 }
 
 // one recorded playout on the IO board (no root move); returns final remaining,
