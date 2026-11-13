@@ -258,3 +258,170 @@ layout brings nothing there and the root-local packages remain untested on
 it. The lane-scaling curve (1/2/4/8 lanes) was planned but not run; the
 machine was needed. Case 4 with d7 and the scaling curve are the first
 follow-up measurements to make.
+
+## Measurement setup (2026-11-13)
+
+* Same machine as above; Chrome 156.0.8078.80, Windows 11 10.0.26300,
+  NVIDIA driver 32.0.16.2101.
+* Baseline = commit `b9cdca3` (the shipped d7 tree), served from a plain copy
+  with a `HEAD-COMMIT` file. Its canonical counts reproduce the 2026-08-25
+  records exactly (38.76 M / 612.8 M / 589.7 M / 1.346 B; corpus total
+  4.533 B, seed 1038 censored at 600 s).
+* Candidate = working tree on `b9cdca3`, asset version `20261113-engine1`.
+* Canonical journals: baseline and the equal-share candidate in
+  `canon-critical-seek-{123,4}.jsonl` and `canon-corpus-seek-q{1..4}.jsonl`
+  (build `candidate`); the final build in `canon-critical-seek2-{123,4}.jsonl`
+  and `canon-corpus-seek2-q{1..4}.jsonl` (build `final`). The corpus ran in
+  four concurrent shards; canonical counts do not depend on machine load.
+* Experiments marked "driver" used a Node single-lane driver that imports
+  `worker.js` directly and latches the same milestones from the worker's
+  result messages. Its counts equal the harness counts (seed 1038: `Z`
+  3 766 347 in both). It is not part of the repository.
+
+### SEEK-1 — clear seek: witness-first target search, line transplant, position search (extra)
+
+Verdict: **critical cases pass the gate on both objectives; corpus `A`
+passes; corpus `Z` passes the geometric-mean ceiling (0.49) and fails the
+per-case ceiling on 29 of 99 boards (worst 1.24)**. The change is in the
+tree; whether the corpus `Z` trade-off is acceptable as the default is the
+owner's decision (see "Stage share" below for the knob).
+
+What it is: a depth-first target search in WASM (`csBegin`/`csStep`, eight
+frontiers that share failed-state certificates through the value table) and
+its worker scheduler (`createClearSeek`): a position search for the first
+zero, line transplants to the other rows once the position value is known,
+and one search below all open rows. `ENGINE.md` Sections 4 and 6 describe
+it. Every line is complete and replayable; a lower bound rises only after an
+exhausted search.
+
+Canonical work, final build against baseline (`Z / A`, CPU positions):
+
+| case | baseline | final | ratio `Z` | ratio `A` |
+|---|---:|---:|---:|---:|
+| 1 (move 16 DA, value 1) | n/a / 38.76 M | n/a / 40.07 M | — | 1.034 |
+| 2 (move 12 KG, value 0) | 16.48 M / 612.8 M | 5.71 M / 27.79 M | 0.346 | 0.045 |
+| 3 (move 22 EA, value 0) | 30.81 M / 589.7 M | 3.20 M / 266.4 M | 0.104 | 0.452 |
+| 4 (move 21 HB, value 1) | n/a / 1.346 B | n/a / 1.068 B | — | 0.793 |
+| critical GM | | | 0.190 | 0.360 |
+
+| corpus (100 boards) | baseline | final |
+|---|---:|---:|
+| completed `A` | 99 (seed 1038 censored at 600 s) | 100 |
+| `A` median / p90 / max | 27.98 M / 90.12 M / 333.3 M | 1.74 M / 5.23 M / 356.8 M (seed 1038) |
+| `A` total, 99 paired boards | 4.533 B | 339.0 M |
+| `Z` median / p90 / max | 168 k / 1.32 M / 3.32 M | 84 k / 449 k / 3.92 M |
+| `Z` total, 99 paired boards | 43.39 M | 19.61 M |
+| paired GM `Z` / `A` | | 0.4933 / 0.0510 |
+| boards above 1.10: `Z` / `A` | | 29 (worst 1.236) / 0 (worst 1.010) |
+
+#### Stage share (the corpus `Z` trade-off)
+
+The position search shares each heuristic stage with the beams. A board that
+the beams solve first then pays for the search too; a board that the search
+solves first saves the wider beams. Driver, corpus `Z` against baseline:
+
+| share of the stage's expansions (minimum burst) | GM `Z` | worst board | boards above 1.10 | `Z` total |
+|---|---:|---:|---:|---:|
+| 0.25 (4 k) | 0.548 | 1.16 | 4 | 25.55 M |
+| **0.5 (8 k), shipped** | 0.498 | 1.31 | 30 | 22.66 M |
+| 1 (16 k) | 0.495 | 1.62 | 27 | 23.40 M |
+| 2 (16 k) | 0.489 | 1.52 | 22 | 20.43 M |
+
+(The driver pairs seed 1038, the worst board; the harness does not, because
+the baseline's `A` is censored there.) The minimum burst alone does not
+change the picture (share 1 with minimum 0 / 2 k / 4 k / 8 k: GM 0.516 /
+0.523 / 0.505 / 0.490, 18 to 28 boards above 1.10). Over four search seeds
+the half share and the equal share are equal within seed noise on the
+average (`Z` GM 0.481–0.498 against 0.484–0.495; `A` total on 99 boards
+280–339 M against 300–331 M), and the half share halves the worst case. No
+share that keeps a material average gain meets the 1.10 per-case ceiling: a
+race of two methods costs more than the better one on some boards. A share
+of 0.25 is the closest (4 boards, worst 1.16) at a smaller average gain
+(median ratio 1.00 against 0.78). `SEEK_STAGE_SHARE` and `SEEK_MIN_BURST`
+in `worker.js` are the two constants.
+
+#### Row search variants (driver, corpus `A`, canonical critical)
+
+* One search below all open rows, patience 4 M expansions without a new line
+  for rows above the exact gate: **kept**. Patience 0 / 1 M / 4 M on 39
+  boards: 241.7 M / 205.0 M / 153.3 M; 4 M against 16 M on 99 boards:
+  299.9 M against 296.1 M.
+* Per-row portfolios in budget tiers, least-invested row first: **rejected**
+  (404.5 M against 299.9 M on 99 boards; case 2 `A` 165 M against 27.8 M;
+  case 3 `A` was lower, 227 M against 266 M).
+* The same patience for rows inside the exact gate (return to the value
+  ladder after 4 M stalled expansions): **rejected**. Case 2 `A` 27.5 M →
+  36.6 M, case 3 304 M → 428 M, case 1 unchanged.
+
+#### Multi-lane rule: no coordinated threshold task on lane zero
+
+Lane zero runs the position search. With coordinated tasks on lane zero as
+well, both ran at half rate and lane zero's tasks became the critical path
+of the frontier. 16 lanes + GPU, case 1 (value 1, no zero), three paired
+repetitions each on a machine that also ran another 16-core job: baseline
+12.0 s; tasks on lane zero 17.0–17.5 s; no tasks on lane zero
+(`thresholdTaskOwner`) 14.4–14.8 s. **Kept.** The rest of the difference is
+the row cost below.
+
+#### Proof-frontier bias and portfolio shape (driver, position proof, five seeds)
+
+Total expansions before the proof frontier's share grows: 1 M / 2 M / 4 M /
+never gave a case 2 first-zero median of 45.5 M / 17.9 M / 8.4 M / 6.5 M.
+32 M **kept**: late enough for the zero hunt, and an exhaustive answer still
+gets most of the effort (case 4: 1.068 B against 1.346 B). Seven persistent frontiers
+(no restarts): case 2 mean 29 M against 7.6 M, **rejected**. No guided
+frontiers: case 3 mean 9.5 M against 3.3 M, **rejected**.
+
+#### Wall time (idle machine, one repetition, RTX 4080)
+
+16 lanes + GPU at 100 % (`prod-critical-seek2.jsonl`,
+`prod-critical-seek2-case4.jsonl`, `prod-corpus-seek2.jsonl`), `Z / A`:
+
+| case | baseline | final | ratio `A` |
+|---|---:|---:|---:|
+| 1 | n/a / 9.06 s | n/a / 10.74 s | 1.19 |
+| 2 | 0.19 s / 84.3 s | 0.20 s / 5.24 s | 0.062 |
+| 3 | 3.08 s / 72.7 s | 0.26 s / 44.9 s | 0.618 |
+| 4 | n/a / 400.9 s | n/a / 398.5 s | 0.99 |
+
+Critical GM: `Z` 0.30 (two cases), `A` 0.46 (four cases). Corpus: `A`
+median 278 → 212 ms, p90 710 → 409 ms, max 4.35 → 3.03 s, total 41.6 →
+26.7 s (GM 0.70); `Z` median 14 → 12 ms, p90 66 → 22 ms, total 2.22 →
+1.45 s (GM 0.78). Case 1 is outside the 1.10 per-case ceiling: no zero
+exists there, lane zero's search and the 15-lane coordinated frontier finish
+together, and the row cost under "Known costs" follows.
+
+2 lanes + GPU at 100 %, the nearest harness setting to the low-power desktop
+default (`prod-2lane-critical-seek.jsonl` for the baseline, measured while
+one canonical shard used one more core; `prod-2lane-critical-seek2.jsonl`
+for the final build):
+
+| case | baseline | final |
+|---|---:|---:|
+| 1 | n/a / 9.68 s | n/a / 8.97 s |
+| 2 | 6.81 s / 173.1 s | 0.38 s / 3.37 s |
+| 3 | 8.94 s / 113.5 s | 0.79 s / 44.7 s |
+
+#### Known costs
+
+* Case 1 `A` is 3.4 % above baseline: the row worth 8 beside an optimum of 1
+  gets one exhaustive search at its lower bound before the value ladder
+  decides it.
+* A position whose value is 2 or more pays for the zero hunt and the proof
+  together. Driver, 64 mid-game positions (53–94 cells) made from corpus
+  boards, cost of the position proof against baseline: value 0 (57
+  positions) GM 0.61, total 32.8 M → 8.6 M; value 1 (4) 0.98–1.04; value 2
+  to 4 (3) 1.37 / 1.91 / 2.46.
+* `tools/engine.pareto.bench.mjs` rewrites the manifest at every start;
+  concurrent runs started together can read it half written (one shard
+  failed that way and was rerun alone). Not fixed here.
+
+#### Test evidence
+
+`tools/engine.test.mjs`, suite "clear seek decisions agree with exhaustive
+small-board values": 51 boards, 349 searches that the root table could not
+answer at once, all scopes and move orders, eight interleaved frontiers, on
+the four binaries. Mutation check: six deliberate soundness faults
+(certificate after a partial root set, a miss that raises unsearched rows,
+an over-strict singleton cut, a shifted line copy, an off-by-one table cut,
+shared slot arenas) each fail 46 to 261 checks.

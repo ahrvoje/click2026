@@ -7,6 +7,7 @@ import {
     mergeLaneResults,
     rootOwner,
     selectLaneCount,
+    thresholdTaskOwner,
 } from "../src/scripts/engine/pool.js";
 
 import assert from "node:assert/strict";
@@ -44,6 +45,20 @@ for (let lanes = 1; lanes <= 16; lanes++) {
     }
 }
 assert.equal(new Set(Array.from({ length: 15 }, (_, k) => rootOwner(k, 16))).size, 15);
+
+// Coordinated threshold tasks: one stable owner per root, never lane zero in
+// a pool of several lanes (it runs the position search), balanced within one
+// over the other lanes.
+assert.equal(thresholdTaskOwner(5, 1), 0);
+for (let lanes = 2; lanes <= 16; lanes++) {
+    const counts = Array(lanes).fill(0);
+    for (let rootIndex = 0; rootIndex < 72; rootIndex++) {
+        counts[thresholdTaskOwner(rootIndex, lanes)]++;
+        assert.equal(thresholdTaskOwner(rootIndex, lanes), 1 + rootIndex % (lanes - 1));
+    }
+    assert.equal(counts[0], 0);
+    assert.ok(Math.max(...counts.slice(1)) - Math.min(...counts.slice(1)) <= 1);
+}
 const seeds = new Set();
 for (let lane = 0; lane < 16; lane++) {
     for (let pass = 0; pass < 16; pass++) seeds.add(laneSeed(1, lane, pass));
@@ -248,7 +263,7 @@ assert.ok(FakeWorker.instances.every((worker) => worker.terminated));
 FakeWorker.instances = [];
 const thresholdPool = new EngineWorkerPool("https://example.test/worker.js", {
     Worker: FakeWorker,
-    laneCount: 2,
+    laneCount: 3,
     mergeIntervalMs: 0, // synchronous merges keep these asserts step-by-step
 });
 const thresholdEmitted = [];
@@ -257,10 +272,12 @@ thresholdPool.postMessage({ type: "analyze", id: 7, board: new Uint8Array(144) }
 const thresholdMoves = [move(0, 1, 0), move(1, 1, 0)];
 FakeWorker.instances[0].emit({ ...laneResult(0, thresholdMoves), remaining: 84 });
 FakeWorker.instances[1].emit({ ...laneResult(1, thresholdMoves), remaining: 84 });
+FakeWorker.instances[2].emit({ ...laneResult(2, thresholdMoves), remaining: 84 });
 const plans = FakeWorker.instances.map((worker) =>
     worker.messages.find((message) => message.type === "threshold-plan"));
 assert.ok(plans.every(Boolean));
 assert.deepEqual(plans.map(({ roots, target }) => ({ roots, target })), [
+    { roots: [0, 1], target: 0 },
     { roots: [0, 1], target: 0 },
     { roots: [0, 1], target: 0 },
 ]);
@@ -277,21 +294,21 @@ const outcome = (lane, type, rootCell, prefix, extra = {}) =>
         prefix,
         ...extra,
     });
-outcome(0, "threshold-prefix-split", 0, [], { children: [
+outcome(1, "threshold-prefix-split", 0, [], { children: [
     { cell: 10, board: proofBoard(1) },
     { cell: 20, board: proofBoard(2) },
 ] });
 assert.ok(FakeWorker.instances.every((worker) =>
     !worker.messages.some((message) => message.type === "threshold-root-bound")));
-outcome(1, "threshold-prefix-miss", 1, []);
+outcome(2, "threshold-prefix-miss", 1, []);
 assert.ok(FakeWorker.instances.every((worker) => worker.messages.some((message) =>
     message.type === "threshold-root-bound" && message.rootCell === 1 && message.lower === 1)));
 const roundOne = FakeWorker.instances[0].messages.find((message) =>
     message.type === "threshold-frontier" && message.round === 1);
-// every task of root 0 is owned by root 0's lane, not spread by task index
+// every task of root 0 is owned by root 0's task lane, not spread by task index
 assert.deepEqual(roundOne.tasks, [
-    { rootCell: 0, prefix: [10], lane: 0 },
-    { rootCell: 0, prefix: [20], lane: 0 },
+    { rootCell: 0, prefix: [10], lane: 1 },
+    { rootCell: 0, prefix: [20], lane: 1 },
 ]);
 const miss = (lane, prefix) => FakeWorker.instances[lane].emit({
     type: "threshold-prefix-miss",
@@ -302,11 +319,11 @@ const miss = (lane, prefix) => FakeWorker.instances[lane].emit({
     rootCell: 0,
     prefix,
 });
-miss(0, [10]);
-miss(0, [10]); // duplicate is idempotent
+miss(1, [10]);
+miss(1, [10]); // duplicate is idempotent
 assert.equal(FakeWorker.instances[0].messages.filter((message) =>
     message.type === "threshold-root-bound" && message.rootCell === 0).length, 0);
-miss(0, [20]);
+miss(1, [20]);
 assert.ok(FakeWorker.instances.every((worker) => worker.messages.some((message) =>
     message.type === "threshold-root-bound" && message.rootCell === 0 && message.lower === 1)));
 assert.ok(FakeWorker.instances.every((worker) => worker.messages.some((message) =>
@@ -320,7 +337,7 @@ assert.deepEqual(thresholdEmitted.at(-1).moves.map(({ score, lower, exact }) =>
 ]);
 const boundMessages = FakeWorker.instances[0].messages.filter((message) =>
     message.type === "threshold-root-bound").length;
-miss(0, [20]); // stale completed-plan traffic is ignored
+miss(1, [20]); // stale completed-plan traffic is ignored
 assert.equal(FakeWorker.instances[0].messages.filter((message) =>
     message.type === "threshold-root-bound").length, boundMessages);
 thresholdPool.terminate();
@@ -331,7 +348,7 @@ thresholdPool.terminate();
 FakeWorker.instances = [];
 const aliasPool = new EngineWorkerPool("https://example.test/worker.js", {
     Worker: FakeWorker,
-    laneCount: 2,
+    laneCount: 3,
     mergeIntervalMs: 0, // synchronous merges keep these asserts step-by-step
 });
 const aliasEmitted = [];
@@ -339,6 +356,7 @@ aliasPool.onmessage = (event) => aliasEmitted.push(event.data);
 aliasPool.postMessage({ type: "analyze", id: 7, board: new Uint8Array(144) });
 FakeWorker.instances[0].emit({ ...laneResult(0, thresholdMoves), remaining: 84 });
 FakeWorker.instances[1].emit({ ...laneResult(1, thresholdMoves), remaining: 84 });
+FakeWorker.instances[2].emit({ ...laneResult(2, thresholdMoves), remaining: 84 });
 const aliasPlan = FakeWorker.instances[0].messages.find((message) =>
     message.type === "threshold-plan");
 const aliasSplit = (lane, rootCell, child, boardState) =>
@@ -353,12 +371,12 @@ const aliasSplit = (lane, rootCell, child, boardState) =>
         children: [{ cell: child, board: boardState }],
     });
 const sharedState = proofBoard(3);
-aliasSplit(0, 0, 10, sharedState);
-aliasSplit(1, 1, 20, sharedState.slice());
+aliasSplit(1, 0, 10, sharedState);
+aliasSplit(2, 1, 20, sharedState.slice());
 const aliasRound = FakeWorker.instances[0].messages.find((message) =>
     message.type === "threshold-frontier" && message.round === 1);
-assert.deepEqual(aliasRound.tasks, [{ rootCell: 0, prefix: [10], lane: 0 }]);
-FakeWorker.instances[0].emit({
+assert.deepEqual(aliasRound.tasks, [{ rootCell: 0, prefix: [10], lane: 1 }]);
+FakeWorker.instances[1].emit({
     type: "threshold-prefix-miss",
     id: 7,
     epoch: aliasPlan.epoch,
@@ -383,7 +401,7 @@ aliasPool.terminate();
 FakeWorker.instances = [];
 const ownerPool = new EngineWorkerPool("https://example.test/worker.js", {
     Worker: FakeWorker,
-    laneCount: 2,
+    laneCount: 3,
     mergeIntervalMs: 0,
 });
 const ownerEmitted = [];
@@ -391,10 +409,11 @@ ownerPool.onmessage = (event) => ownerEmitted.push(event.data);
 ownerPool.postMessage({ type: "analyze", id: 7, board: new Uint8Array(144) });
 FakeWorker.instances[0].emit({ ...laneResult(0, thresholdMoves), remaining: 84 });
 FakeWorker.instances[1].emit({ ...laneResult(1, thresholdMoves), remaining: 84 });
+FakeWorker.instances[2].emit({ ...laneResult(2, thresholdMoves), remaining: 84 });
 const ownerPlan = FakeWorker.instances[0].messages.find((message) => message.type === "threshold-plan");
 const ownerFrontier = FakeWorker.instances[0].messages.find((message) => message.type === "threshold-frontier");
-assert.deepEqual(ownerFrontier.tasks.map((task) => task.lane), [0, 1]);
-FakeWorker.instances[1].emit({
+assert.deepEqual(ownerFrontier.tasks.map((task) => task.lane), [1, 2]);
+FakeWorker.instances[0].emit({
     type: "threshold-prefix-miss", id: 7, epoch: ownerPlan.epoch, target: 0, round: 0,
     rootCell: 0, prefix: [],
 });

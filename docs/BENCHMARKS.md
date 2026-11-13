@@ -398,6 +398,10 @@ unfinished milestone.
 | 2026-08-25 | `3e8433b`+v2 instr. | production-latency | d5: + BOUND-1 (cases 1–3 only; run cut short) | n/a / 24.8 s | 0.13 s / 116.8 s | 7.6 s / 105.8 s | — | 0.94 | 0.92 (3 cases) | no effect vs d4; removed |
 | 2026-08-25 | `3e8433b`+v2 instr. | production-latency | d6: + LOCAL-1 root-local tasks (cases 1–3) | n/a / 14.3 s | 0.14 s / 116.6 s | 3.1 s / 102.2 s | — | 0.62 | 0.68 (3 cases) | **kept**: case 1 −45 %, first zero of case 3 −62 % |
 | 2026-08-25 | `3e8433b`+v2 instr. | production-latency | d7: + 2^22-entry satellite tables (cases 1–3) | n/a / 9.6 s | 0.16 s / 84.1 s | 2.9 s / 74.1 s | — | 0.63 | 0.48 (3 cases) | **kept**: −63 % / −37 % / −36 % to `A` |
+| 2026-11-13 | `b9cdca3` | canonical-work (1 lane) | baseline (`canon-critical-seek-123.jsonl`, `canon-critical-seek-4.jsonl`) | n/a / 38.76 M | 16.48 M / 612.8 M | 30.81 M / 589.7 M | n/a / 1.346 B | baseline | baseline | baseline |
+| 2026-11-13 | `b9cdca3`+SEEK-1 | canonical-work | SEEK-1 clear seek, half stage share (`canon-critical-seek2-123.jsonl`, `canon-critical-seek2-4.jsonl`) | n/a / 40.07 M | 5.71 M / 27.79 M | 3.20 M / 266.4 M | n/a / 1.068 B | 0.1896 | 0.3600 | gate passes; case 1 `A` 1.034 |
+| 2026-11-13 | `b9cdca3` | production-latency (16 lanes + RTX 4080) | baseline (`prod-critical-seek2.jsonl`, `prod-critical-seek2-case4.jsonl`) | n/a / 9.06 s | 0.19 s / 84.3 s | 3.08 s / 72.7 s | n/a / 400.9 s | baseline | baseline | baseline |
+| 2026-11-13 | `b9cdca3`+SEEK-1 | production-latency | SEEK-1 clear seek, half stage share (same journals) | n/a / 10.74 s | 0.20 s / 5.24 s | 0.26 s / 44.9 s | n/a / 398.5 s | 0.30 | 0.46 | case 1 `A` 1.19 is above the per-case ceiling; cases 2 and 3 improve, case 4 is equal |
 
 Case 4 for d5–d7 and the lane-scaling curve were not measured: the machine
 was needed and the series was stopped (about 60 GPU-minutes short). Case 4's
@@ -454,6 +458,10 @@ Every seed's record is in the named journal.
 | 2026-08-25 | `3e8433b`+v2 instr. | production-latency | d5: + BOUND-1 | 100/100 | 249 ms | 644 ms | 4 783 ms | 38.8 s | 1.0391 | 0.9913 | within noise |
 | 2026-08-25 | `3e8433b`+v2 instr. | production-latency | d6: + LOCAL-1 (root-local coordinated tasks) | 100/100 | 256 ms | 639 ms | 4 751 ms | 39.2 s | 1.0198 | 1.0059 | within noise |
 | 2026-08-25 | `3e8433b`+v2 instr. | production-latency | d7: + 2^22-entry satellite tables | 100/100 | 246 ms | 646 ms | 4 725 ms | 39.0 s | 1.0247 | 1.0074 | within noise |
+| 2026-11-13 | `b9cdca3` | canonical-work (1 lane, 600 s limit) | baseline (`canon-corpus-seek-q1..q4.jsonl`) | 99/100 (Z 100; seed 1038 censored) | 27.98 M | 90.12 M | 333.3 M | 4.533 B | baseline | baseline | baseline |
+| 2026-11-13 | `b9cdca3`+SEEK-1 | canonical-work | SEEK-1 clear seek, half stage share (`canon-corpus-seek2-q1..q4.jsonl`) | 100/100 (Z 100) | 1.74 M | 5.23 M | 356.8 M (seed 1038) | 695.8 M (339.0 M on the 99 paired boards) | 0.4933 | 0.0510 | `A` passes; `Z` passes on GM and fails the per-case ceiling on 29 boards (worst 1.236) — see the improvement log |
+| 2026-11-13 | `b9cdca3` | production-latency (16 lanes + RTX 4080) | baseline (`prod-corpus-seek2.jsonl`) | 100/100 (Z 100) | 278 ms | 710 ms | 4 345 ms | 41.6 s | baseline | baseline | baseline |
+| 2026-11-13 | `b9cdca3`+SEEK-1 | production-latency | SEEK-1 clear seek, half stage share (`prod-corpus-seek2.jsonl`) | 100/100 (Z 100) | 212 ms | 409 ms | 3 033 ms | 26.7 s | 0.7774 | 0.7019 | improves beyond the no-op noise envelope on GM and total |
 
 Note on corpus latency: `c2f` is count-identical to the baseline on every
 full-board seed (the changed code paths are never entered), so its paired

@@ -1123,6 +1123,7 @@ export function setBoard(): i32 {
     valueSolvedRoot = -1;
     valueSolvedValue = -1;
     cancelThreshold();
+    cancelClearSeek();
     layerDepth = 0;
     passWidth = 0;
     rootRemaining = boardRemaining(pu8(ROOT_BOARD));
@@ -3330,6 +3331,405 @@ export function vsBuildLine(k: i32, target: i32): i32 {
         unchecked(PLAYOUT_LINE[len++] = <u8>move);
     }
     return 0;
+}
+
+// ---------------------------------------------------------------------------
+// clear seek — target DFS with cell-identity tracking and guided move order
+//
+// A root row's value is almost always decided by a witness, not by a proof:
+// every row of the 100-board reference corpus has value zero. The search
+// below therefore answers "is there a line from here that ends at or below
+// `target`?" and is ordered to say yes quickly:
+//
+//   * Every cell keeps the identity (label) of its square on the analysis
+//     board. A known line of another root assigns each label the index of
+//     the move that removes it. Ordering moves by the smallest such rank
+//     replays that line in a different move order ("transplant"), and the
+//     DFS repairs the places where the new order no longer fits.
+//   * Without a guide, moves are ordered by a clearing policy.
+//   * A state that cannot reach the target is cut: more singleton colors
+//     than the target allows, or a value-table entry or certificate above it.
+//   * A state whose children all failed is stored as a context-free
+//     certificate `value > target`, shared with the threshold solver.
+//
+// The arena is private, so a paused value or threshold frontier survives a
+// clear seek. An exhausted search is a proof that every searched root is
+// above the target; stopping early proves nothing.
+//
+// Several frontiers ("slots") run side by side. Run time of a depth-first
+// witness search is heavy tailed in the move order: on one 71-cell position
+// one order needed 0.06 M expansions and another more than 20 M. Frontiers
+// with different orders advance in turn and share every certificate through
+// the value table, so the first witness costs about the slot count times the
+// best order, and an exhaustive answer costs about one frontier, not one per
+// slot (measured: the 24 M-expansion no-zero proof of benchmark case 1 takes
+// 25 M with seven frontiers).
+// ---------------------------------------------------------------------------
+
+// The slot count, the scope codes and the mode bits are exported globals: the
+// worker reads them from the binary and does not repeat them.
+export const CS_SLOTS: i32 = 8;
+const CS_FRAMES: i32 = CS_SLOTS * EXACT_STACK;
+const CS_BOARDS = new StaticArray<u8>(CS_FRAMES * CELLS);
+const CS_LABELS = new StaticArray<u8>(CS_FRAMES * CELLS);
+const CS_REPS = new StaticArray<u8>(CS_FRAMES * MAX_ROOTS);
+const CS_COUNT = new StaticArray<i32>(CS_FRAMES);
+const CS_CURSOR = new StaticArray<i32>(CS_FRAMES);
+const CS_MOVE = new StaticArray<u8>(CS_FRAMES);
+const CS_HASH = new StaticArray<u64>(CS_FRAMES);
+const CS_REMAINING = new StaticArray<u8>(CS_FRAMES);
+const CS_RANK = new StaticArray<u8>(CS_SLOTS * (CELLS + 1)); // label -> guide move index, 255 = none
+const CS_ROOTSET = new StaticArray<u8>(CS_SLOTS * MAX_ROOTS); // roots a slot searches below
+const CS_KEYS = new StaticArray<u32>(MAX_ROOTS);
+const CS_GUIDE_LABELS = new StaticArray<u8>(CELLS);
+const CS_COLOR_TOTAL = new StaticArray<i32>(COLORS + 1);
+
+// per-slot state
+const CS_STATE = new StaticArray<u8>(CS_SLOTS);   // 0 idle, 1 active
+const CS_DEPTH = new StaticArray<i32>(CS_SLOTS);
+const CS_TARGET = new StaticArray<i32>(CS_SLOTS);
+const CS_WHOLE = new StaticArray<u8>(CS_SLOTS);   // 1: every root is searched (the analysis board itself)
+const CS_MODE = new StaticArray<i32>(CS_SLOTS);
+const CS_GUIDED = new StaticArray<u8>(CS_SLOTS);
+
+const CS_IDLE: u8 = 0;
+const CS_ACTIVE: u8 = 1;
+
+// Search scope of csBegin: a root index, or one of these.
+export const CS_SCOPE_WHOLE: i32 = -1;     // every root
+export const CS_SCOPE_SET: i32 = -2;       // the roots flagged in IO[0..rootCount)
+
+// Move-order policy bits; the bits above the low byte hold a seed. The
+// default is by class (a move that removes a whole color, then the other
+// colors, then the dominant color) with larger groups first.
+export const CS_MODE_NO_TABU: i32 = 2;     // do not defer the dominant color
+export const CS_MODE_RANDOM: i32 = 8;      // seeded pseudo-random order inside a class
+export const CS_MODE_SCAN: i32 = 16;       // board scan order, as the threshold solver
+
+// state of the slot being stepped (loaded by csEnter)
+let csBase: i32 = 0;      // first frame of the slot
+let csRankBase: i32 = 0;
+let csTarget: i32 = 0;
+let csMode: i32 = 0;
+let csWhole: bool = false;
+let csGuided: bool = false;
+let csFoundScore: i32 = NO_SCORE;
+
+function cancelClearSeek(): void {
+    for (let slot = 0; slot < CS_SLOTS; slot++) {
+        unchecked(CS_STATE[slot] = CS_IDLE);
+        unchecked(CS_DEPTH[slot] = 0);
+    }
+}
+
+function csEnter(slot: i32): void {
+    csBase = slot * EXACT_STACK;
+    csRankBase = slot * (CELLS + 1);
+    csTarget = unchecked(CS_TARGET[slot]);
+    csMode = unchecked(CS_MODE[slot]);
+    csWhole = unchecked(CS_WHOLE[slot]) != 0;
+    csGuided = unchecked(CS_GUIDED[slot]) != 0;
+}
+
+// Removes the group at `cell` from a color board and from its label twin.
+// Both boards have the same occupancy, so the two collapses move the same
+// cells and the labels stay attached to their colors.
+function applyMoveLabeled(bd: usize, lb: usize, cell: i32): i32 {
+    const size = floodFill(bd, cell);
+    if (size < 2) return 0;
+    let touched: u32 = 0;
+    for (let i = 0; i < size; i++) {
+        const c = <i32>unchecked(GROUP_CELLS[i]);
+        setCellAt(bd, c, 0);
+        setCellAt(lb, c, 0);
+        touched |= <u32>unchecked(CELL_COL_BIT[c]);
+    }
+    collapse(bd, touched);
+    collapse(lb, touched);
+    return size;
+}
+
+// The moves of depths [0, depth) of the current slot are a complete line
+// from the analysis board.
+function csRecordTerminal(depth: i32, value: i32): void {
+    if (depth < 1 || depth > LINE_MAX) return;
+    const first = unchecked(CS_MOVE[csBase]);
+    for (let k = 0; k < rootCount; k++) {
+        if (unchecked(ROOT_REP[k]) != first) continue;
+        if (value < unchecked(ROOT_BEST[k])) {
+            unchecked(ROOT_BEST[k] = value);
+            unchecked(ROOT_LINE_LEN[k] = <u8>depth);
+            memory.copy(pu8(ROOT_LINES) + <usize>(k * LINE_MAX),
+                pu8(CS_MOVE) + <usize>csBase, depth);
+            rootScoreImproved(k);
+        }
+        return;
+    }
+}
+
+// Examines the board already written to depth `depth` of the current slot.
+// Returns -1 when the frame was pushed, 0 for a state proved above the
+// target and 1 for a witness. At depth 0 (the analysis board) `rootSet` is
+// the offset of the slot's root set and only those roots are searched; at
+// every other depth it is -1.
+function csPush(depth: i32, rootSet: i32): i32 {
+    const frame = csBase + depth;
+    const bd = pu8(CS_BOARDS) + <usize>(frame * CELLS);
+    const lb = pu8(CS_LABELS) + <usize>(frame * CELLS);
+    // A frame that covers every legal move stands for its board. A partial
+    // root set does not: no table probe, no certificate.
+    const complete = rootSet < 0 || csWhole;
+    scanExactStats(bd);
+    if (complete && statSingletonLower > csTarget) return 0;
+    const hash = statHash;
+    const remaining = statRemaining;
+    const singletons = statSingletonLower;
+    let forced = -1;
+    if (complete) {
+        const memo = vttLookup(hash);
+        if (memo >= 0) {
+            if (memo > csTarget) return 0;
+            forced = vttHitMove;
+        } else if (vttHitLower > csTarget) {
+            return 0;
+        }
+    }
+
+    const n = enumerateGroups(bd);
+    if (n == 0) {
+        csRecordTerminal(depth, remaining);
+        if (remaining <= csTarget) {
+            csFoundScore = remaining;
+            return 1;
+        }
+        return 0;
+    }
+
+    let dominant = 0, dominantCount = 0;
+    for (let c = 1; c <= COLORS; c++) {
+        const total = unchecked(colorTotal[c]);
+        unchecked(CS_COLOR_TOTAL[c] = total);
+        if (total > dominantCount) { dominantCount = total; dominant = c; }
+    }
+    if (csMode & CS_MODE_NO_TABU) dominant = 0;
+    const noise: u64 = hash ^ (<u64>(csMode >>> 8) * 0x9E3779B97F4A7C15);
+
+    let m = 0;
+    for (let g = 0; g < n; g++) {
+        // On the analysis board the enumeration index is the root index.
+        if (rootSet >= 0 && unchecked(CS_ROOTSET[rootSet + g]) == 0) continue;
+        const rep = <i32>unchecked(REPS[g]);
+        const color = <i32>unchecked(REP_COLORS[g]);
+        const size = <i32>unchecked(REP_SIZES[g]);
+        const after = unchecked(CS_COLOR_TOTAL[color]) - size;
+        // The child would hold one more singleton color than its parent.
+        if (after == 1 && singletons + 1 > csTarget) continue;
+        let key: u32 = 0; // a value-table policy move goes first
+        if (rep != forced) {
+            let rank: u32 = 255;
+            if (csGuided) {
+                const off = <i32>unchecked(REP_OFFSETS[g]);
+                for (let j = 0; j < size; j++) {
+                    const label = <i32>load<u8>(lb + <usize>unchecked(ENUM_CELLS[off + j]));
+                    const r = <u32>unchecked(CS_RANK[csRankBase + label]);
+                    if (r < rank) rank = r;
+                }
+            }
+            // Inside one guide rank: scan order, or the class order with
+            // larger groups first or a seeded shuffle.
+            let secondary: u32 = 1;
+            if (!(csMode & CS_MODE_SCAN)) {
+                let order: i32;
+                if (csMode & CS_MODE_RANDOM) {
+                    let z = noise ^ (<u64>(rep + 1) * 0xBF58476D1CE4E5B9);
+                    z = (z ^ (z >> 29)) * 0x94D049BB133111EB;
+                    order = <i32>((z >> 40) & 63);
+                } else {
+                    order = 31 - (size > 31 ? 31 : size);
+                }
+                const cls = after == 0 ? 0 : color == dominant ? 2 : 1;
+                secondary = <u32>(cls * 64 + order + 1);
+            }
+            key = (rank << 24) | (secondary << 8) | <u32>g;
+        }
+        // insertion sort, ascending key
+        let at = m;
+        while (at > 0 && unchecked(CS_KEYS[at - 1]) > key) {
+            unchecked(CS_KEYS[at] = unchecked(CS_KEYS[at - 1]));
+            unchecked(CS_REPS[frame * MAX_ROOTS + at] = unchecked(CS_REPS[frame * MAX_ROOTS + at - 1]));
+            at--;
+        }
+        unchecked(CS_KEYS[at] = key);
+        unchecked(CS_REPS[frame * MAX_ROOTS + at] = <u8>rep);
+        m++;
+    }
+    if (m == 0) {
+        // every searched child holds too many singleton colors
+        if (complete) thresholdStoreCertificate(hash, csTarget, remaining);
+        return 0;
+    }
+
+    unchecked(CS_COUNT[frame] = m);
+    unchecked(CS_CURSOR[frame] = 0);
+    unchecked(CS_HASH[frame] = hash);
+    unchecked(CS_REMAINING[frame] = <u8>remaining);
+    return -1;
+}
+
+// The slot exhausted its search: every root of its set is above the target.
+function csFinishMiss(slot: i32): i32 {
+    unchecked(CS_STATE[slot] = CS_IDLE);
+    const lower = unchecked(CS_TARGET[slot]) + 1;
+    const setBase = slot * MAX_ROOTS;
+    for (let k = 0; k < rootCount; k++) {
+        if (unchecked(CS_ROOTSET[setBase + k]) == 0) continue;
+        // An exhausted search found no line at or below the target, so the
+        // replayable score is above it. Anything else is a contradiction:
+        // count it and leave the row alone.
+        if (unchecked(ROOT_BEST[k]) < lower) {
+            exactContradictions++;
+            continue;
+        }
+        raiseRootLower(k, lower);
+    }
+    return lower;
+}
+
+// Starts a clear seek in `slot`. `scope` is a root index (only lines that
+// begin with that root), CS_SCOPE_WHOLE (-1, the whole position) or
+// CS_SCOPE_SET (-2, the roots flagged non-zero in IO[0..rootCount)). A root
+// whose lower bound is already above the target is left out. guide >= 0
+// orders moves by the best known line of that root. Returns -1 while
+// running, -2 for an invalid request, a score <= target for a witness
+// (already merged into the root table) and target + 1 when every searched
+// root is above the target (their lower bounds are raised). The caller owns
+// the effort budget: csStep runs one chunk.
+export function csBegin(slot: i32, scope: i32, guide: i32, target: i32, mode: i32): i32 {
+    if (slot < 0 || slot >= CS_SLOTS) return -2;
+    unchecked(CS_STATE[slot] = CS_IDLE);
+    unchecked(CS_DEPTH[slot] = 0);
+    if (scope < CS_SCOPE_SET || scope >= rootCount || guide < -1 || guide >= rootCount ||
+        target < 0 || target > CELLS || rootCount == 0) return -2;
+
+    const setBase = slot * MAX_ROOTS;
+    let members = 0;
+    for (let k = 0; k < rootCount; k++) {
+        const wanted = scope == CS_SCOPE_WHOLE || scope == k ||
+            (scope == CS_SCOPE_SET && load<u8>(pu8(IO) + <usize>k) != 0);
+        if (wanted && unchecked(ROOT_BEST[k]) <= target) return unchecked(ROOT_BEST[k]);
+        const member = wanted && <i32>unchecked(ROOT_LOWER[k]) <= target;
+        unchecked(CS_ROOTSET[setBase + k] = member ? 1 : 0);
+        if (member) members++;
+    }
+    unchecked(CS_TARGET[slot] = target);
+    unchecked(CS_WHOLE[slot] = scope == CS_SCOPE_WHOLE ? 1 : 0);
+    unchecked(CS_MODE[slot] = mode);
+    unchecked(CS_GUIDED[slot] = 0);
+    if (members == 0) return target + 1; // every wanted bound is above the target already
+
+    const rankBase = slot * (CELLS + 1);
+    memory.fill(pu8(CS_RANK) + <usize>rankBase, 255, CELLS + 1);
+    if (guide >= 0) {
+        const len = <i32>unchecked(ROOT_LINE_LEN[guide]);
+        memory.copy(pu8(PLAYOUT_BOARD), pu8(ROOT_BOARD), CELLS);
+        for (let cell = 0; cell < CELLS; cell++) {
+            unchecked(CS_GUIDE_LABELS[cell] =
+                unchecked(ROOT_BOARD[cell]) != 0 ? <u8>(cell + 1) : 0);
+        }
+        for (let i = 0; i < len; i++) {
+            const size = floodFill(pu8(PLAYOUT_BOARD),
+                <i32>unchecked(ROOT_LINES[guide * LINE_MAX + i]));
+            if (size < 2) break;
+            const rank: u8 = i < 254 ? <u8>i : 254;
+            let touched: u32 = 0;
+            for (let j = 0; j < size; j++) {
+                const c = <i32>unchecked(GROUP_CELLS[j]);
+                unchecked(CS_RANK[rankBase + <i32>unchecked(CS_GUIDE_LABELS[c])] = rank);
+                unchecked(PLAYOUT_BOARD[c] = 0);
+                unchecked(CS_GUIDE_LABELS[c] = 0);
+                touched |= <u32>unchecked(CELL_COL_BIT[c]);
+            }
+            collapse(pu8(PLAYOUT_BOARD), touched);
+            collapse(pu8(CS_GUIDE_LABELS), touched);
+        }
+        unchecked(CS_GUIDED[slot] = 1);
+    }
+
+    csEnter(slot);
+    const first = csBase * CELLS;
+    memory.copy(pu8(CS_BOARDS) + <usize>first, pu8(ROOT_BOARD), CELLS);
+    for (let cell = 0; cell < CELLS; cell++) {
+        unchecked(CS_LABELS[first + cell] =
+            unchecked(ROOT_BOARD[cell]) != 0 ? <u8>(cell + 1) : 0);
+    }
+    csFoundScore = NO_SCORE;
+    const pushed = csPush(0, setBase);
+    if (pushed == 0) return csFinishMiss(slot);
+    if (pushed == 1) return csFoundScore;
+    unchecked(CS_DEPTH[slot] = 1);
+    unchecked(CS_STATE[slot] = CS_ACTIVE);
+    return -1;
+}
+
+// Runs up to `chunk` expansions of `slot`. Returns -1 while the search is
+// still open (call again), -2 for an idle slot, otherwise as csBegin.
+export function csStep(slot: i32, chunk: i32): i32 {
+    if (slot < 0 || slot >= CS_SLOTS || unchecked(CS_STATE[slot]) != CS_ACTIVE) return -2;
+    csEnter(slot);
+    let depth = unchecked(CS_DEPTH[slot]);
+    let spent = 0;
+    while (spent < chunk) {
+        if (depth == 0) return csFinishMiss(slot);
+
+        const frame = csBase + depth - 1;
+        const cursor = unchecked(CS_CURSOR[frame]);
+        if (cursor >= unchecked(CS_COUNT[frame])) {
+            // The analysis board gets a certificate only when every root
+            // was searched; a partial root set certifies nothing about it.
+            if (depth > 1 || csWhole) {
+                thresholdStoreCertificate(unchecked(CS_HASH[frame]), csTarget,
+                    <i32>unchecked(CS_REMAINING[frame]));
+            }
+            depth--;
+            continue;
+        }
+        if (depth >= EXACT_STACK) { // cannot happen: depth <= 72
+            unchecked(CS_STATE[slot] = CS_IDLE);
+            return -2;
+        }
+
+        unchecked(CS_CURSOR[frame] = cursor + 1);
+        const move = unchecked(CS_REPS[frame * MAX_ROOTS + cursor]);
+        const child = pu8(CS_BOARDS) + <usize>((frame + 1) * CELLS);
+        memory.copy(child, pu8(CS_BOARDS) + <usize>(frame * CELLS), CELLS);
+        if (csGuided) {
+            const childLabels = pu8(CS_LABELS) + <usize>((frame + 1) * CELLS);
+            memory.copy(childLabels, pu8(CS_LABELS) + <usize>(frame * CELLS), CELLS);
+            applyMoveLabeled(child, childLabels, <i32>move);
+        } else {
+            // cell identities matter only to a guided order
+            applyMove(child, <i32>move);
+        }
+        unchecked(CS_MOVE[frame] = move);
+        spent++;
+        nodesExpanded++;
+        exactPositions++;
+
+        const pushed = csPush(depth, -1);
+        if (pushed == 1) {
+            unchecked(CS_STATE[slot] = CS_IDLE);
+            return csFoundScore;
+        }
+        if (pushed == -1) depth++;
+    }
+    unchecked(CS_DEPTH[slot] = depth);
+    return -1;
+}
+
+// Stops one slot, or every slot for a negative index.
+export function csCancel(slot: i32): void {
+    if (slot < 0) cancelClearSeek();
+    else if (slot < CS_SLOTS) unchecked(CS_STATE[slot] = CS_IDLE);
 }
 
 // ---------------------------------------------------------------------------

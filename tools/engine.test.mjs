@@ -2277,6 +2277,206 @@ suite("threshold decisions agree with exhaustive small-board values", () => {
     }
 });
 
+suite("clear seek decisions agree with exhaustive small-board values", () => {
+    const memo = new Map();
+    const brute = (position) => {
+        const key = position.flat().join("");
+        if (memo.has(key)) return memo.get(key);
+        const groups = enumerateGroups(position);
+        let value = groups.length === 0 ? remainingOf(position) : SIZE * SIZE;
+        for (const group of groups) {
+            const child = clonePosition(position);
+            removeGroup(child, group.cells);
+            value = Math.min(value, brute(child));
+        }
+        memo.set(key, value);
+        return value;
+    };
+
+    const SLOTS = eng.CS_SLOTS.value;
+    const WHOLE = eng.CS_SCOPE_WHOLE.value;
+    const SET = eng.CS_SCOPE_SET.value;
+    const MODES = [
+        0,
+        eng.CS_MODE_SCAN.value,
+        eng.CS_MODE_NO_TABU.value,
+        eng.CS_MODE_RANDOM.value | (0x1234 << 8),
+        eng.CS_MODE_RANDOM.value | eng.CS_MODE_NO_TABU.value | (0x77 << 8),
+    ];
+    // Requests csBegin could not answer from the root table: the test is
+    // vacuous if the instant baselines decide everything.
+    const searched = { unguided: 0, guided: 0 };
+
+    const load = (position) => {
+        setIOBoard(position);
+        eng.setBoard();
+        return collectResults().roots;
+    };
+    const begin = (slot, scope, guide, target, mode, flags) => {
+        if (flags) mem().set(flags, IO);
+        const result = eng.csBegin(slot, scope, guide, target, mode);
+        if (result === -1) searched[guide >= 0 ? "guided" : "unguided"]++;
+        return result;
+    };
+    const finish = (slot, scope, guide, target, mode, chunk, flags) => {
+        let result = begin(slot, scope, guide, target, mode, flags);
+        let turns = 0;
+        while (result === -1 && turns++ < 1_000_000) result = eng.csStep(slot, chunk);
+        check(result >= 0, "clear seek did not finish", { slot, scope, guide, target, mode, result });
+        return result;
+    };
+    const lowersOf = (roots) => roots.map((_, k) => eng.getRootLower(k));
+    // A bound may never cross the exact value of its row, and every line is a
+    // legal line of its own row that ends at the claimed score.
+    const sound = (position, values, context) => {
+        const roots = collectResults().roots;
+        roots.forEach((root, k) => {
+            check(eng.getRootLower(k) <= values[k] && root.best >= values[k],
+                "clear seek bound crossed the exact row value",
+                { ...context, k, value: values[k], lower: eng.getRootLower(k), best: root.best });
+            check(replayLine(position, root.line) === root.best &&
+                root.cells.includes(root.line[0]),
+            "clear seek line does not replay inside its row", { ...context, k, root });
+        });
+        return roots;
+    };
+
+    const rnd = mulberry32(0xC1EA25EE);
+    let samples = 0;
+    for (let sample = 0; sample < 60; sample++) {
+        const position = Array.from({ length: SIZE }, () => Array(SIZE).fill(0));
+        const columns = 3 + Math.floor(rnd() * 3);
+        for (let x = 0; x < columns; x++) {
+            const height = 2 + Math.floor(rnd() * 4);
+            for (let y = 0; y < height; y++) position[x][y] = 1 + Math.floor(rnd() * 3);
+        }
+        const groups = enumerateGroups(position);
+        if (groups.length < 2) continue;
+        samples++;
+        const first = load(position);
+        const values = first.map((root) => {
+            const child = clonePosition(position);
+            removeGroup(child, root.cells.map(fieldOf));
+            return brute(child);
+        });
+        const value = Math.min(...values);
+        const mode = (i) => MODES[(sample + i) % MODES.length];
+        const chunk = 1 + (sample % 3);
+
+        // whole position: a witness at or below the value, a proof above it
+        for (const [i, target] of [value - 1, value, value + 1].entries()) {
+            if (target < 0) continue;
+            load(position);
+            const result = finish(i, WHOLE, -1, target, mode(i), chunk);
+            const roots = sound(position, values, { sample, scope: "whole", target });
+            if (value <= target) {
+                check(result <= target && roots.some((root) => root.best <= target),
+                    "whole clear seek missed an existing line", { sample, target, value, result });
+            } else {
+                check(result === target + 1 &&
+                    lowersOf(roots).every((lower) => lower >= target + 1),
+                "whole clear seek miss did not raise every row", { sample, target, value, result });
+            }
+        }
+
+        for (let k = 0; k < values.length; k++) {
+            // one row: a miss raises that row only and certifies nothing
+            // about the analysis board
+            if (values[k] > 0) {
+                const target = values[k] - 1;
+                const before = lowersOf(load(position));
+                const result = finish(SLOTS - 1, k, -1, target, mode(k), chunk);
+                const after = lowersOf(sound(position, values, { sample, scope: k, target }));
+                check(result === values[k] && after[k] === values[k] &&
+                    after.every((lower, j) => j === k || lower === before[j]),
+                "row clear seek miss changed another row", { sample, k, target, before, after });
+                const whole = finish(0, WHOLE, -1, target, mode(k + 1), chunk);
+                sound(position, values, { sample, scope: "whole after row", target });
+                check(value <= target ? whole <= target : whole === target + 1,
+                    "a row miss decided the whole position", { sample, k, target, value, whole });
+            }
+            // one row at its value, following the best line of another row
+            const roots = load(position);
+            const guide = roots.map((root, j) => ({ j, best: root.best }))
+                .filter(({ j }) => j !== k).sort((a, b) => a.best - b.best)[0].j;
+            const result = finish(k % SLOTS, k, guide, values[k], mode(k), chunk);
+            const after = sound(position, values, { sample, scope: k, guide, target: values[k] });
+            check(result === values[k] && after[k].best === values[k],
+                "guided row clear seek missed the row value", { sample, k, guide, result });
+        }
+
+        // a set of rows: only its members are searched and raised
+        const flags = Uint8Array.from(values, (_, k) => (k % 2 === sample % 2 ? 1 : 0));
+        const members = values.filter((_, k) => flags[k] !== 0);
+        if (members.length > 0) {
+            const lowest = Math.min(...members);
+            if (lowest > 0) {
+                const before = lowersOf(load(position));
+                const result = finish(2, SET, -1, lowest - 1, mode(2), chunk, flags);
+                const after = lowersOf(sound(position, values, { sample, scope: "set miss" }));
+                check(result === lowest && after.every((lower, k) =>
+                    (flags[k] !== 0 ? lower >= lowest : lower === before[k])),
+                "set clear seek miss raised the wrong rows", { sample, flags, before, after });
+            }
+            load(position);
+            const result = finish(3, SET, -1, lowest, mode(3), chunk, flags);
+            const after = sound(position, values, { sample, scope: "set witness" });
+            check(result <= lowest && after.some((root, k) => flags[k] !== 0 && root.best === lowest),
+                "set clear seek missed a member line", { sample, flags, lowest, result });
+        }
+
+        // every slot at once, one expansion per turn, sharing certificates
+        for (const target of [value - 1, value]) {
+            if (target < 0) continue;
+            load(position);
+            const open = [];
+            const results = [];
+            for (let slot = 0; slot < SLOTS; slot++) {
+                const result = begin(slot, WHOLE, -1, target, slot === 0 ? MODES[1] : mode(slot));
+                if (result === -1) open.push(slot);
+                else results.push(result);
+            }
+            for (let turns = 0; open.length > 0 && turns < 1_000_000; turns++) {
+                const slot = open.shift();
+                const result = eng.csStep(slot, 1);
+                if (result === -1) open.push(slot);
+                else results.push(result);
+            }
+            sound(position, values, { sample, scope: "interleaved", target });
+            check(open.length === 0 && results.length === SLOTS && results.every((result) =>
+                (value <= target ? result >= 0 && result <= target : result === target + 1)),
+            "interleaved clear seeks disagree with brute force", { sample, target, value, results });
+        }
+    }
+    check(samples >= 30 && searched.unguided >= 100 && searched.guided >= 10,
+        "clear seek fixture no longer exercises the search", { samples, searched });
+
+    // request validation, and every way a slot stops
+    const position = Array.from({ length: SIZE }, () => Array(SIZE).fill(0));
+    for (const [x, column] of ["23122", "2213", "113313", "23"].entries()) {
+        for (let y = 0; y < column.length; y++) position[x][y] = Number(column[y]);
+    }
+    const count = load(position).length;
+    check(eng.csBegin(SLOTS, WHOLE, -1, 0, 0) === -2 && eng.csBegin(-1, WHOLE, -1, 0, 0) === -2 &&
+        eng.csBegin(0, count, -1, 0, 0) === -2 && eng.csBegin(0, SET - 1, -1, 0, 0) === -2 &&
+        eng.csBegin(0, WHOLE, count, 0, 0) === -2 && eng.csBegin(0, WHOLE, -1, -1, 0) === -2 &&
+        eng.csBegin(0, WHOLE, -1, SIZE * SIZE + 1, 0) === -2,
+    "clear seek accepted an invalid request");
+    check(eng.csStep(0, 1) === -2 && eng.csStep(SLOTS, 1) === -2, "an idle clear seek slot stepped");
+    const openSlots = () => {
+        load(position);
+        return eng.csBegin(0, WHOLE, -1, 0, 0) === -1 && eng.csBegin(1, WHOLE, -1, 0, MODES[1]) === -1;
+    };
+    check(openSlots(), "clear seek fixture is decided without search");
+    eng.csCancel(0);
+    check(eng.csStep(0, 1) === -2 && eng.csStep(1, 1) === -1, "csCancel stopped the wrong slot");
+    eng.csCancel(-1);
+    check(eng.csStep(1, 1) === -2, "csCancel(-1) left a slot open");
+    check(openSlots(), "clear seek fixture is decided without search");
+    load(position);
+    check(eng.csStep(0, 1) === -2 && eng.csStep(1, 1) === -2, "setBoard left a clear seek open");
+});
+
 // --- 5: exact solver vs brute force -------------------------------------------
 
 suite("exact solver agrees with brute force on small boards", () => {

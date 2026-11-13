@@ -102,6 +102,17 @@ export function laneOwnsRoot(rootIndex, lane, laneCount) {
 }
 
 /**
+ * Lane that runs the coordinated threshold tasks of a root. With several
+ * lanes, lane zero gets none: while the position value is open it runs the
+ * position search (worker.js, clear seek), which asks the same question with
+ * one shared table. Tasks on lane zero would halve both searches.
+ */
+export function thresholdTaskOwner(rootIndex, laneCount) {
+    const lanes = Math.max(1, Math.floor(laneCount));
+    return lanes === 1 ? 0 : 1 + rootOwner(rootIndex, lanes - 1);
+}
+
+/**
  * Derive independent non-zero 32-bit search seeds for stochastic beam passes.
  * Root ownership prevents duplicate exact/private work; different seeds keep
  * global portfolio lanes from walking the same beam corridor.
@@ -596,10 +607,10 @@ export class EngineWorkerPool {
             target,
             roots: candidates.map((move) => move.cell),
         };
-        // Tasks are owned by the lane that owns their representative root
-        // (stable enumeration ordinal), so one lane's value table sees a
-        // whole root subtree and its transpositions instead of a slice of
-        // every subtree.
+        // Tasks are owned by one lane per representative root (stable
+        // enumeration ordinal, thresholdTaskOwner), so one lane's value
+        // table sees a whole root subtree and its transpositions instead of
+        // a slice of every subtree.
         this._thresholdRootIndex = new Map(merged.moves.map((move) => [move.cell, move.k]));
         this._thresholdPlan = plan;
         this._thresholdRound = 0;
@@ -668,7 +679,7 @@ export class EngineWorkerPool {
             return {
                 rootCell: representative.rootCell,
                 prefix: representative.prefix.slice(),
-                lane: rootOwner(rootIndex, this.laneCount),
+                lane: thresholdTaskOwner(rootIndex, this.laneCount),
                 aliases,
                 stateKey: typeof task.stateKey === "string" ? task.stateKey : null,
             };

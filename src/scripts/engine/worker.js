@@ -54,14 +54,14 @@
 // These query revisions must match ENGINE_ASSET_VERSION in engine-ui.js.
 // Versioning the complete module graph prevents a cached pre-change helper
 // from making the worker fail during static module linking.
-import { createGpu, dominantColor } from "./gpu.js?build=20260825-engine12";
+import { createGpu, dominantColor } from "./gpu.js?build=20261113-engine1";
 import {
     analysisState, canTransferExactSuffix, caretakerProofCandidates, createSearchProgress,
     exactCandidateOrder, mirrorClickedPrefixTasks, positionProofCandidates, recordSearchPass,
     remainingAfterMove, roundRobinPrefixTasks, settlementReady, shouldGpuCaretake,
     summarizePositionProof,
-} from "./schedule.js?build=20260825-engine12";
-import { laneOwnsRoot, laneSeed } from "./pool.js?build=20260825-engine12";
+} from "./schedule.js?build=20261113-engine1";
+import { laneOwnsRoot, laneSeed } from "./pool.js?build=20261113-engine1";
 
 const workerParams = new URL(self.location.href).searchParams;
 const LANES = Math.max(1, Number.parseInt(workerParams.get("lanes") ?? "1", 10) || 1);
@@ -71,6 +71,9 @@ const GPU_ALLOWED = workerParams.get("gpu") !== "0";
 // cpu=0 (settings "Use CPU" off): the WASM core still provides the instant
 // baselines and replay validation, but sustained search is GPU-only
 const CPU_ALLOWED = workerParams.get("cpu") !== "0";
+// Diagnostic knob: another seed stream for the randomized clear seek, so a
+// benchmark can measure the spread of its heavy-tailed run time.
+const SEEK_SEED = Number.parseInt(workerParams.get("seekSeed") ?? "0", 10) || 0;
 
 const SIZE = 12;
 const CHUNK = 16000;            // beam expansions per slice, ~10 ms
@@ -117,6 +120,35 @@ const TOP_RANKS = 5;            // core top-five plus the first positive row get
 const SETTLE_PASSES = 24;       // unchanged max-width global passes before settlement
 const CACHE_MAX = 64;           // remembered positions for warm starts
 const POST_INTERVAL_MS = 150;
+// Clear seek (asm/engine.ts "clear seek"): a target DFS with several move
+// orders that share every failed-state certificate. The last engine slot
+// runs the short line-transplant repairs; the others hold the portfolio of
+// one search (the whole position, or a set of root rows). The first
+// SEEK_PERSISTENT_SLOTS keep their frontier, the others restart with a new
+// seed on a Luby schedule. Slot count, scope codes and mode bits are read
+// from the binary (createClearSeek).
+const SEEK_SLICE = 2048;            // expansions per frontier turn, under 1 ms
+const SEEK_PERSISTENT_SLOTS = 3;
+const SEEK_LUBY_UNIT = 256;
+// Position-seek budget after a heuristic stage: this share of the stage's
+// expansions, inside the burst limits. Measured on the 100-board corpus over
+// four seeds: a half share finds the first zero as cheaply on average as an
+// equal share (geometric mean 0.49 of the beam-only engine for both) and
+// costs a board that the beams solve first at most 31 % more, not 62 %.
+const SEEK_STAGE_SHARE = 0.5;
+const SEEK_MIN_BURST = 8000;
+const SEEK_MAX_BURST = 2000000;
+const SEEK_QUANTUM = 240000;        // continuous phase: expansions per cycle
+const SEEK_PROOF_BIAS = 32000000;   // expansions before the proof frontier is favoured
+// Transplant repair budgets per (row, guide) attempt and the number of guides
+// one row may try per pass at that tier. Tier 0 alone clears three of four
+// rows of a full board once one clearing line is known.
+const TRANSPLANT_BUDGETS = [600, 6000, 60000];
+const TRANSPLANT_GUIDES = [Infinity, 4, 2];
+// Open rows above the exact gate cannot be exhausted. Their search stops
+// after this many expansions without a new line and returns the lane to the
+// beams; it then gets one SEEK_QUANTUM per continuous cycle.
+const ROW_SEEK_STALL = 4000000;
 const GPU_BEAM_ASSIST_PER_ROOT = 2;
 const GPU_BEAM_ASSIST_MAX_BOARDS = 4096;
 // Resource pacing keeps each engaged core (and the GPU pump) at a target duty
@@ -817,6 +849,30 @@ async function analyze(myJob, isStale) {
     }
     moves = post(false);
 
+    // Clear-seek share after a heuristic stage: give the position search
+    // `budget` expansions and, once the position value is decided, transplant
+    // the best lines to the other rows. Budgets follow the cost of the stage
+    // just run (SEEK_STAGE_SHARE), so neither search family can starve the
+    // other: the beam schedule costs at most 1.5 times its own work, the
+    // search at most three times.
+    const seek = createClearSeek(isStale, postIfDue);
+    const seekStage = async (budget, tier) => {
+        for (let pass = 0; pass < 2; pass++) {
+            const transplanted = await seek.transplant(moves, tier);
+            if (isStale()) return;
+            if (transplanted) moves = transplanted;
+            if (pass === 1 || budget <= 0) break;
+            const searched = await seek.position(moves, budget);
+            if (isStale()) return;
+            if (!searched) break;
+            moves = searched;
+        }
+        moves = post(false);
+    };
+    // GPU-only settings keep the CPU to baselines and replay validation.
+    if (CPU_ALLOWED || gpuState !== "on") await seekStage(0, 0);
+    if (isStale()) return;
+
     if (await finishLaneIfComplete(moves)) return;
 
     // GPU-only mode (settings "Use CPU" off or CPU share 0): the greedy
@@ -870,6 +926,9 @@ async function analyze(myJob, isStale) {
     }
     moves = post(false);
     if (await finishLaneIfComplete(moves)) return;
+    await seekStage(SEEK_MIN_BURST, 0);
+    if (isStale()) return;
+    if (await finishLaneIfComplete(moves)) return;
 
     await gpuBaselineReady;
     if (isStale()) return;
@@ -891,6 +950,7 @@ async function analyze(myJob, isStale) {
     // 5. deterministic widening beam passes — always the full ladder, even
     // when a clear shows up early: the other top moves still need refining
     for (const width of WIDEN_WIDTHS) {
+        const beamStart = collectResults().nodes;
         eng.beamBeginPartition(width, 0, LANE, LANES);
         for (;;) {
             if (isStale()) return;
@@ -900,6 +960,12 @@ async function analyze(myJob, isStale) {
         }
         if (isStale()) return;
         moves = post(false);
+        if (await finishLaneIfComplete(moves)) return;
+
+        await seekStage(Math.min(SEEK_MAX_BURST, Math.max(SEEK_MIN_BURST,
+            Math.floor((collectResults().nodes - beamStart) * SEEK_STAGE_SHARE))),
+            width >= 512 ? 1 : 0);
+        if (isStale()) return;
         if (await finishLaneIfComplete(moves)) return;
 
         // Every normal beam shares the tuned fragmentation heuristic. Near
@@ -926,6 +992,44 @@ async function analyze(myJob, isStale) {
             if (await finishLaneIfComplete(moves)) return;
         }
     }
+
+    // Rows still open once the position value is decided: transplant every
+    // known line at growing repair budgets, then search below all open rows
+    // together; a new line of any row is a new guide, so transplants follow
+    // every change. Rows inside the exact gate are decided here (the search
+    // is exhaustive in the limit). Rows above it get `patience` expansions
+    // without a new line before the lane returns to the beams.
+    let rowStalled = 0;
+    let rowPatience = 0;
+    const seekRows = async (patience) => {
+        rowPatience += patience;
+        for (;;) {
+            for (let tier = 0; tier < TRANSPLANT_BUDGETS.length; tier++) {
+                const transplanted = await seek.transplant(moves, tier);
+                if (isStale()) return;
+                if (transplanted) moves = post(false);
+            }
+            const open = seek.rowCandidates(moves);
+            if (open.length === 0) return;
+            if (rowStalled >= rowPatience && open.some((move) =>
+                childRemaining(move) > EXACT_TRY_REMAINING)) return;
+            const worked = await seek.rows(moves, SEEK_QUANTUM);
+            if (isStale() || worked === false) return;
+            if (worked === true) {
+                rowStalled += SEEK_QUANTUM;
+                moves = collectResults().moves; // peer proofs arrive by message
+                postIfDue();
+            } else {
+                rowStalled = 0;
+                rowPatience = ROW_SEEK_STALL;
+                moves = worked;
+            }
+        }
+    };
+    await seekRows(ROW_SEEK_STALL);
+    if (isStale()) return;
+    moves = post(false);
+    if (await finishLaneIfComplete(moves)) return;
 
     // Compact children already qualify for the persistent exact ladder below.
     // Do not make them wait behind a potentially billion-node heuristic
@@ -980,7 +1084,48 @@ async function analyze(myJob, isStale) {
         // device to a single dropped refill.
         if (gpuPumpEnabled && gpuState === "on") fillGpuPipeline();
 
-        const coordinated = await coordinatedLadder.advance(moves);
+        // Clear seek first. Lane zero owns the position search: it decides
+        // the position value from below (a zero, else a proof that none
+        // exists) with one transposition-shared search over all roots.
+        // The pool gives it no coordinated task (pool.js thresholdTaskOwner),
+        // so while a plan runs on the other lanes this loop stays on the
+        // position search. Every lane then transplants new lines and works
+        // on its own rows.
+        const positionOpen = !summarizePositionProof(moves, (move) => move.lower).positionExact;
+        if (LANE === 0 && positionOpen) {
+            const searched = await seek.position(moves, SEEK_QUANTUM);
+            if (isStale()) return;
+            if (searched) {
+                moves = searched;
+                await seekRows(ROW_SEEK_STALL);
+                if (isStale()) return;
+                moves = post(false);
+                continue;
+            }
+            // In one lane the position search replaces the per-root
+            // threshold decisions below: same question, same certificates,
+            // no prefix splitting. On a board inside the exact gate nothing
+            // else can decide the position, so stay on it.
+            if (LANES === 1 && moves.every((move) => move.exact ||
+                childRemaining(move) <= EXACT_TRY_REMAINING)) {
+                postIfDue();
+                continue;
+            }
+        } else if (!positionOpen) {
+            // A line found by any later stage or peer lane is a new guide,
+            // and rows above the gate get their per-cycle share.
+            const before = eng.getResultVersion();
+            await seekRows(SEEK_QUANTUM);
+            if (isStale()) return;
+            if (eng.getResultVersion() !== before) {
+                moves = post(false);
+                continue;
+            }
+        }
+
+        const coordinated = LANES === 1 && LANE === 0 && positionOpen
+            ? { active: false, changed: false }
+            : await coordinatedLadder.advance(moves);
         if (coordinated.active) {
             if (coordinated.changed || performance.now() - lastPost > POST_INTERVAL_MS) {
                 moves = post(false);
@@ -1658,7 +1803,7 @@ function createCoordinatedThresholdLadder(isStale, postIfDue) {
         cancel();
         const tasks = [];
         for (const source of plan.tasks) {
-            if (source.lane !== LANE) continue; // owned by the representative root's lane
+            if (source.lane !== LANE) continue; // one owner lane per representative root
             const row = moves.find((move) => move.cell === source.rootCell);
             if (!row || !Array.isArray(source.prefix) || source.prefix.length >= 80) {
                 throw new Error(`invalid coordinated threshold task ${source.rootCell}/${source.prefix}`);
@@ -1802,6 +1947,292 @@ function createCoordinatedThresholdLadder(isStale, postIfDue) {
                 return completed;
             }
             return { active: true, changed: false };
+        },
+    };
+}
+
+// Luby restart sequence 1,1,2,1,1,2,4,…: within a logarithmic factor of the
+// best restart schedule for a search whose run time is heavy tailed.
+function luby(index) {
+    let k = 1;
+    while ((1 << k) - 1 < index) k++;
+    return (1 << k) - 1 === index ? 1 << (k - 1) : luby(index - (1 << (k - 1)) + 1);
+}
+
+// Clear-seek scheduler. Three jobs, in priority order:
+//   position  — does any line reach the position's lower bound? A witness
+//               makes the position optimal (a zero is the first objective);
+//               an exhausted search raises every row's lower bound.
+//   transplant — replay a better line of another root below each unresolved
+//               row, with a short repair search (asm: guide ranks).
+//   rows      — an unguided portfolio per unresolved row at its lower bound.
+// Every result is written to the WASM root table by the search itself:
+// lines are complete and replayable, lower bounds come only from exhausted
+// searches. Budgets here decide effort, never soundness.
+function createClearSeek(isStale, postIfDue) {
+    const SEEK_GUIDED_SLOT = eng.CS_SLOTS.value - 1;
+    const SEEK_PORTFOLIO_SLOTS = SEEK_GUIDED_SLOT;
+    const SEEK_SCOPE_WHOLE = eng.CS_SCOPE_WHOLE.value;
+    const SEEK_SCOPE_SET = eng.CS_SCOPE_SET.value;
+    const SEEK_MODE_NO_TABU = eng.CS_MODE_NO_TABU.value;
+    const SEEK_MODE_RANDOM = eng.CS_MODE_RANDOM.value;
+    const SEEK_MODE_SCAN = eng.CS_MODE_SCAN.value;
+    let seedCounter = laneSeed(0x5EE4 + SEEK_SEED * 7919, LANE, 7) & 0x3FFFFF;
+    const nextMode = () => {
+        seedCounter = (seedCounter + 1) & 0x3FFFFF;
+        return (seedCounter << 8) | SEEK_MODE_RANDOM |
+            ((seedCounter & 1) ? SEEK_MODE_NO_TABU : 0);
+    };
+    // Which search the portfolio slots hold:
+    // { root (a csBegin scope), target, proofTarget, guides, flags, signature,
+    //   guideTurn, slots, spent }
+    let portfolio = null;
+    const transplantTried = new Set();
+    const transplantUsed = new Map(); // row:target:tier -> guides tried
+
+    const dropPortfolio = () => {
+        if (portfolio) for (let slot = 0; slot < SEEK_PORTFOLIO_SLOTS; slot++) eng.csCancel(slot);
+        portfolio = null;
+    };
+
+    // Frontier 0 is the proof frontier: board scan order, never restarted,
+    // at the proof target. Every other frontier hunts a witness at the lower
+    // target with a seeded order. A guided one follows the best line of
+    // another root (for the position search: a near miss) and repairs it;
+    // every (re)start takes the next guide in turn, so all known lines get
+    // tried at every scale.
+    const startSlot = (slot, guided) => {
+        // csBegin reads a root set from IO, which every other call reuses.
+        if (portfolio.root === SEEK_SCOPE_SET) mem().set(portfolio.flags, IO);
+        if (slot === 0) {
+            return eng.csBegin(0, portfolio.root, -1, portfolio.proofTarget, SEEK_MODE_SCAN);
+        }
+        const guides = portfolio.guides;
+        const guide = guided && guides.length > 0
+            ? guides[portfolio.guideTurn++ % guides.length] : -1;
+        return eng.csBegin(slot, portfolio.root, guide, portfolio.target, nextMode());
+    };
+
+    // (Re)starts the portfolio for one search. A witness is sought at
+    // `target`; the proof frontier works at `proofTarget` >= target (one
+    // below the incumbent: a miss there settles the question at once, and
+    // misses at lower targets would be redundant). `guides` are root indices
+    // in preference order. Returns -1 while open, otherwise the immediate
+    // result of csBegin.
+    const beginPortfolio = (root, target, proofTarget, guides, flags = null, signature = "") => {
+        dropPortfolio();
+        portfolio = {
+            root, target, proofTarget, guides, flags, signature,
+            guideTurn: 0, slots: [], spent: 0,
+        };
+        for (let slot = 0; slot < SEEK_PORTFOLIO_SLOTS; slot++) {
+            const guided = (slot & 1) === 1; // every second frontier follows a guide
+            const result = startSlot(slot, guided);
+            if (result !== -1) {
+                dropPortfolio();
+                return result;
+            }
+            portfolio.slots.push({
+                restarts: slot >= SEEK_PERSISTENT_SLOTS, guided, run: 1, left: SEEK_LUBY_UNIT,
+            });
+        }
+        return -1;
+    };
+
+    // Advances every frontier once. Returns { result, spent }: result -1
+    // while open, else what csStep returned for the frontier that finished.
+    const sweepPortfolio = (limit) => {
+        let spent = 0;
+        // The longer a search runs without a witness, the more likely it is
+        // a proof: the proof frontier's share grows from one turn in seven
+        // to a half, three quarters and nine tenths of the time, so an
+        // exhaustive answer costs little more than a single frontier.
+        const others = portfolio.slots.length - 1;
+        const turns = portfolio.spent < SEEK_PROOF_BIAS ? 1 :
+            portfolio.spent < 4 * SEEK_PROOF_BIAS ? others :
+                portfolio.spent < 16 * SEEK_PROOF_BIAS ? 3 * others : 9 * others;
+        portfolio.spent += SEEK_SLICE * (turns + others);
+        const proofStep = Math.max(1, Math.min(limit, SEEK_SLICE * turns));
+        const proofResult = eng.csStep(0, proofStep);
+        spent += proofStep;
+        if (proofResult !== -1) return { result: proofResult, spent };
+        for (let slot = 1; slot < portfolio.slots.length && spent < limit; slot++) {
+            const state = portfolio.slots[slot];
+            const step = state.restarts ? Math.min(SEEK_SLICE, state.left) : SEEK_SLICE;
+            let result = eng.csStep(slot, step);
+            spent += step;
+            if (result === -1 && state.restarts && (state.left -= step) <= 0) {
+                state.run++;
+                state.left = SEEK_LUBY_UNIT * luby(state.run);
+                result = startSlot(slot, state.guided);
+            }
+            if (result !== -1) return { result, spent };
+        }
+        return { result: -1, spent };
+    };
+
+    // Root indices of the lines worth following, best first.
+    const guidesBelow = (moves, score, exceptCell, limit) => moves
+        .filter((move) => move.line.length > 0 && move.score < score && move.cell !== exceptCell)
+        .sort((a, b) => a.score - b.score || a.line.length - b.line.length || a.cell - b.cell)
+        .slice(0, limit).map((move) => move.k);
+
+    return {
+        // Position search for up to `budget` expansions. Returns the fresh
+        // move list when the root table changed, otherwise null.
+        async position(moves, budget) {
+            let spent = 0;
+            let changed = false;
+            for (let sweeps = 1; spent < budget && moves.length > 0; sweeps++) {
+                if (isStale()) break;
+                // a peer lane or a GPU playout may have decided the position
+                if ((sweeps & 7) === 0) moves = collectResults().moves;
+                const proof = summarizePositionProof(moves, (move) => move.lower);
+                if (proof.positionExact) {
+                    if (portfolio?.root === SEEK_SCOPE_WHOLE) dropPortfolio();
+                    break;
+                }
+                const target = proof.positionLower;
+                const proofTarget = proof.positionUpper - 1;
+                let result = -1;
+                if (!portfolio || portfolio.root !== SEEK_SCOPE_WHOLE || portfolio.target !== target ||
+                    portfolio.proofTarget !== proofTarget) {
+                    // near misses of any row guide the repair frontiers
+                    result = beginPortfolio(SEEK_SCOPE_WHOLE, target, proofTarget,
+                        guidesBelow(moves, Infinity, -1, 4));
+                }
+                if (result === -1) {
+                    const sweep = sweepPortfolio(budget - spent);
+                    result = sweep.result;
+                    spent += sweep.spent;
+                }
+                if (result !== -1) {
+                    // A witness or an exhausted target changed the root
+                    // table; the next turn restarts at the new bounds.
+                    dropPortfolio();
+                    if (result < 0) break; // defensive: an idle slot
+                    changed = true;
+                    moves = collectResults().moves;
+                }
+                postIfDue();
+                await pace();
+            }
+            return changed && !isStale() ? collectResults().moves : null;
+        },
+
+        // One transplant pass at `tier`, repeated while it produces new
+        // guides. Returns the fresh move list when any row improved.
+        async transplant(moves, tier) {
+            // A transplant copies a score another row already has, so it
+            // cannot improve the position value. That value is the first
+            // objective: no row work before it is decided.
+            if (!summarizePositionProof(moves, (move) => move.lower).positionExact) return null;
+            const budget = TRANSPLANT_BUDGETS[tier];
+            let improvedAny = false;
+            for (;;) {
+                let improved = false;
+                const guides = moves.filter((move) => move.line.length > 0)
+                    .sort((a, b) => a.score - b.score || a.line.length - b.line.length ||
+                        a.cell - b.cell);
+                let turns = 0;
+                for (const row of moves) {
+                    if (row.exact || !owns(row) || row.lower >= row.score) continue;
+                    for (const guide of guides) {
+                        if (guide.score >= row.score) break;
+                        if (guide.cell === row.cell) continue;
+                        const target = Math.max(row.lower, guide.score);
+                        if (target >= row.score) continue;
+                        const key = `${row.cell}:${guide.cell}:${guide.score}:${target}:${tier}`;
+                        if (transplantTried.has(key)) continue;
+                        const usedKey = `${row.cell}:${target}:${tier}`;
+                        const used = transplantUsed.get(usedKey) ?? 0;
+                        if (used >= TRANSPLANT_GUIDES[tier]) break;
+                        transplantTried.add(key);
+                        transplantUsed.set(usedKey, used + 1);
+                        if (isStale()) return null;
+                        let result = eng.csBegin(SEEK_GUIDED_SLOT, row.k, guide.k, target, 0);
+                        for (let spent = 0; result === -1 && spent < budget;) {
+                            const step = Math.min(SEEK_SLICE * 4, budget - spent);
+                            result = eng.csStep(SEEK_GUIDED_SLOT, step);
+                            spent += step;
+                            if (result === -1 && spent < budget) {
+                                await pace();
+                                if (isStale()) return null;
+                            }
+                        }
+                        eng.csCancel(SEEK_GUIDED_SLOT);
+                        if (result >= 0) { // a witness, or the row's bound rose
+                            improved = true;
+                            break;
+                        }
+                    }
+                    if ((++turns & 3) === 0) {
+                        postIfDue();
+                        await pace();
+                        if (isStale()) return null;
+                    }
+                }
+                if (!improved) break;
+                improvedAny = true;
+                moves = collectResults().moves;
+            }
+            return improvedAny ? moves : null;
+        },
+
+        // Open rows the row search works on: those that can still match the
+        // position optimum, and those one decision away from their value.
+        // Any other row is worse than the optimum by more than one; its
+        // exact value is the value ladder's job.
+        rowCandidates(moves) {
+            if (moves.length === 0) return [];
+            const proof = summarizePositionProof(moves, (move) => move.lower);
+            if (!proof.positionExact) return []; // the position search owns the slots
+            return moves.filter((move) => owns(move) && !move.exact &&
+                move.lower < move.score &&
+                (move.lower <= proof.positionUpper || move.score - move.lower === 1));
+        },
+
+        // One search below every open row at the smallest open lower bound,
+        // for up to `budget` expansions. Open rows are related: the first new
+        // line usually transplants to the others, and they share failed
+        // states. Returns the fresh move list when the root table changed
+        // (a witness, or every member row's bound rose), false when no row
+        // is open, otherwise true.
+        async rows(moves, budget) {
+            let spent = 0;
+            for (let sweeps = 1; spent < budget; sweeps++) {
+                if (isStale()) return true;
+                // a peer lane or a GPU playout may have settled a row
+                if ((sweeps & 15) === 0) moves = collectResults().moves;
+                const open = this.rowCandidates(moves);
+                if (open.length === 0) {
+                    if (portfolio?.root === SEEK_SCOPE_SET) dropPortfolio();
+                    return false;
+                }
+                const target = Math.min(...open.map((move) => move.lower));
+                const members = open.filter((move) => move.lower === target);
+                const signature = `${target}:${members.map((move) => move.cell).join(",")}`;
+                let result = -1;
+                if (!portfolio || portfolio.root !== SEEK_SCOPE_SET ||
+                    portfolio.signature !== signature) {
+                    const flags = new Uint8Array(moves.length);
+                    for (const move of members) flags[move.k] = 1;
+                    result = beginPortfolio(SEEK_SCOPE_SET, target, target,
+                        guidesBelow(moves, target + 1, -1, 8), flags, signature);
+                }
+                if (result === -1) {
+                    const sweep = sweepPortfolio(budget - spent);
+                    result = sweep.result;
+                    spent += sweep.spent;
+                }
+                if (result !== -1) {
+                    dropPortfolio();
+                    return result >= 0 ? collectResults().moves : true;
+                }
+                postIfDue();
+                await pace();
+            }
+            return true;
         },
     };
 }
@@ -2118,7 +2549,7 @@ async function main() {
     for (const name of [`${stem}.wasm`, `${stem}-scalar.wasm`]) {
         try {
             const wasmURL = new URL(`./${name}`, import.meta.url);
-            wasmURL.searchParams.set("build", "20260825-engine12");
+            wasmURL.searchParams.set("build", "20261113-engine1");
             const response = await fetch(wasmURL);
             if (!response.ok) throw new Error(`${name} HTTP ${response.status} ${response.statusText}`);
             const bytes = await response.arrayBuffer();

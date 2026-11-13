@@ -396,6 +396,48 @@ heuristic or malformed line into a score or proof.
    so the top list only ever gets more reliable with time; any player move
    restarts analysis on the new position (stale results discarded by id).
 
+### Clear seek in the schedule
+
+The clear seek (Section 6) is a target search: "is there a line that ends at
+or below `target`?". The worker runs it in three roles, in this priority:
+
+1. **Position search.** Target: the position's lower bound (zero on almost
+   every board). A witness makes the position optimal; this is the first
+   objective of the engine. An exhausted search raises every row's lower
+   bound. It runs after the playout portfolio and after each widening beam
+   pass, with half the expansions the stage before it used (8 k minimum, 2 M
+   maximum). Neither search family can then starve the other: the beam
+   schedule costs at most 1.5 times its own work, the search at most three
+   times. The share is a measured trade-off (improvement log, SEEK-1): a
+   larger share does not lower the average cost of the first zero and raises
+   the cost of the boards that the beams solve first.
+2. **Line transplant.** Runs only when the position value is decided. For each
+   unresolved row, the best lines of the other rows are replayed below that
+   row in a different move order, with a short repair search (600, 6 000 and
+   60 000 expansions per attempt in three tiers). On a full board the first
+   tier alone clears about three of four rows once one clearing line is known.
+3. **Row search.** One search below all open rows that can still match the
+   optimum or are one decision from their value, at their smallest lower
+   bound. A new line of any row is a new guide, so transplants follow every
+   change. Rows inside the exact gate are searched to a decision. Rows above
+   it stop after 4 M expansions without a new line; the lane then returns to
+   the beams and the row search keeps 240 k expansions per cycle.
+
+In continuous investigation, lane zero owns the position search (240 k
+expansions per cycle). With one lane and a board inside the exact gate, the
+position search replaces the per-root threshold decisions: it asks the same
+question with one shared table and no prefix splitting. With several lanes,
+the pool gives lane zero no coordinated threshold task
+(`thresholdTaskOwner`), so lane zero stays on the position search while the
+other lanes run the coordinated frontier. With tasks on lane zero, both
+searches ran at half rate and the no-zero proof of benchmark case 1 came
+later (see the improvement log).
+
+Every result is written to the WASM root table by the search itself. Lines
+are complete and replay from the analysis board; a lower bound rises only
+after an exhausted search. Budgets and schedules decide effort, never
+soundness.
+
 ### Interactivity
 
 Each worker runs search in ~10 ms WASM slices (`beamStep(16000)`) and yields
@@ -647,11 +689,12 @@ For a positive incumbent `U`, the pool coordinates a complete fixed-prefix
 frontier at target `U - 1` for every row with
 `lower ≤ U - 1 < score` whose child has at most 88 cells. The initial frontier
 has one empty-prefix task per candidate.
-Every task in a broadcast frontier is owned by the lane that owns the task's
-representative root (`rootOwner(k, lanes)`, carried as `task.lane`), so all
+Every task in a broadcast frontier is owned by one lane per representative
+root (`thresholdTaskOwner(k, lanes)`, carried as `task.lane`), so all
 prefixes below one root — and their retries — run on one lane whose value
-table then covers that whole subtree and its transpositions. The pool rejects
-an outcome from any other lane. (Ownership by task index spread one root over
+table then covers that whole subtree and its transpositions. In a pool of
+several lanes the owner is never lane zero, which runs the position search
+(Section 4, clear seek). The pool rejects an outcome from any other lane. (Ownership by task index spread one root over
 all lanes and re-searched every deep transposition per lane; see the
 improvement log.) A worker runs
 `thresholdBeginRootPrefix` with a 250k-node budget. If that budget is exhausted
@@ -683,6 +726,71 @@ exact ladder when no coordinated plan is active. Its first retained attempt is
 8 M nodes and retries escalate ×4 up to 2 B nodes. Changing its root/target or
 starting an incompatible exact/value search cancels that retained DFS state,
 so a stale decision cannot be merged into another obligation.
+
+### Clear seek (`csBegin` / `csStep` / `csCancel`)
+
+A row's value is almost always decided by a witness, not by a proof: every
+row of the 100-board corpus has value zero. The clear seek is a depth-first
+target search built to say "yes" quickly, and to keep a "no" sound.
+
+`csBegin(slot, scope, guide, target, mode)` starts a search in one of
+`CS_SLOTS` (8) independent frontiers. `scope` is a root index, every root
+(`CS_SCOPE_WHOLE`) or the roots flagged in the IO buffer (`CS_SCOPE_SET`).
+`csStep(slot, chunk)` runs up to `chunk` expansions. Both return -1 while the
+search is open, a score at or below the target for a witness, and
+`target + 1` when every searched root is above the target. `csCancel` stops
+one slot or all slots; `setBoard` stops all. The slot count, scope codes and
+mode bits are exported WASM globals; the worker reads them from the binary.
+
+* **Move order.** By default: a move that removes a whole color, then the
+  other colors, then the dominant color; larger groups first. Mode bits select
+  board scan order (as the threshold solver), no deferral of the dominant
+  color, or a seeded shuffle inside each class. A value-table policy move
+  goes first.
+* **Guided order (transplant).** Each cell keeps the identity of its square on
+  the analysis board. A known line of another root gives each identity the
+  index of the move that removes it; moves are then ordered by the smallest
+  such index in their group. The search replays that line in a different move
+  order and repairs the places where the order no longer fits.
+* **Cuts.** A state with more single-cell colors than the target allows, or
+  with a value-table value or certificate above the target, cannot hold a
+  witness.
+* **Certificates.** A state whose children all failed is stored as the
+  context-free certificate `value > target`, in the table the threshold
+  solver uses. A search over a partial root set stores no certificate for the
+  analysis board.
+* **Results.** Every terminal the search reaches that improves its root is
+  copied into the root table as a complete line. An exhausted search raises
+  the lower bound of exactly the roots it searched. A search that stops early
+  proves nothing. An exhausted search over a root whose replayable score is
+  already at or below the target is a contradiction: it is counted
+  (`getExactContradictions`) and the row is left unchanged.
+
+The arena is private, so a paused value or threshold frontier survives a
+clear seek.
+
+**Portfolio.** The run time of a depth-first witness search is heavy tailed
+in the move order: on one 71-cell position one order needed 0.06 M expansions
+and another more than 20 M. The worker therefore advances seven frontiers in
+turn (2 048 expansions per turn). They share every certificate through the
+value table, so the first witness costs about seven times the best order, and
+an exhaustive answer costs about one frontier (measured: the 24 M-expansion
+no-zero proof of benchmark case 1 takes 25 M with seven frontiers).
+
+* Frontier 0 is the proof frontier: scan order, never restarted, at one below
+  the incumbent. Its share grows from one turn in seven to a half, three
+  quarters and nine tenths after 32 M, 128 M and 512 M portfolio expansions.
+* Frontiers 1-2 keep their state; frontiers 3-6 restart with a new seed on a
+  Luby schedule (unit 256 expansions).
+* Every second frontier follows a guide: for the position search the best
+  near misses of any row, for a row search the lines at or below its target.
+  Each restart takes the next guide in turn.
+* The eighth slot runs the transplant repairs.
+
+The suite `clear seek decisions agree with exhaustive small-board values`
+checks every scope, move order and the interleaved slots against brute force,
+replays every line, and checks that a row miss changes no other row and
+decides nothing about the whole position.
 
 ### Value solver (`vsBegin` / `vsStep` / `vsBuildLine`)
 
@@ -1256,6 +1364,15 @@ the former unbounded heap-starvation tail is gone.
   treated as proof throughput below the exact gate; see the improvement log
   for the measured scaling curve and the remaining options (task locality by
   root, larger satellite tables, fewer lanes in the proof band).
+* **The clear seek is a racing partner, not a replacement**: it shares
+  every stage with the beams, so a board that the beams solve first pays for
+  the search too (first zero up to 31 % later on the corpus, 0.49 of the old
+  cost on geometric average). Its proofs use only single-cell colors and
+  certificates as cuts, so a row far above the optimum (benchmark case 1: a
+  row worth 8 beside an optimum of 1) costs one exhaustive search at its
+  lower bound before the value ladder decides it (+4 % canonical work on that
+  case). A cheap sign that such a row cannot match the optimum would remove
+  that search.
 * **Partitioned greedy setup is not worth a barrier**: `setBoard` costs
   0.47 ms on a full board and 0.05 ms on the critical cases (measured), so
   duplicating it per lane is cheaper than any cross-lane exchange.
