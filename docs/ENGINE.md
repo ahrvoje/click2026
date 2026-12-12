@@ -222,10 +222,11 @@ heuristic or malformed line into a score or proof.
    clearing line, and revisiting a position (rewind) restores everything
    it ever knew about it instantly.
 1. **Greedy baselines** (`setBoard`): for each legal move, a
-   largest-group-first rollout. Instant (~15 ms for 144 cells), guarantees
-   every root has a real score before anything else is shown. Each root child
-   also gets an admissible permanent-cell lower bound; a baseline that meets
-   it is proven immediately.
+   largest-group-first rollout gives each root a real score before display.
+   The engine proves the score if it meets the permanent-cell lower bound.
+   A 1,024-slot cache shares deterministic greedy suffixes across different
+   prefixes. A hash selects the slot. All 144 cells must match before the
+   engine can append the stored suffix to the current prefix.
 2. **One-ply child table** (`probeRootChildTable`): for every owned unresolved
    root, materialize its child and give *each* legal second move the same cheap
    largest-group continuation it would receive as a root if the player clicked
@@ -236,10 +237,10 @@ heuristic or malformed line into a score or proof.
    the grandchildren safely strengthens the parent row; equality proves it,
    and a clearing line proves itself at lower bound zero. The pass is bounded
    to one shallow table per root and is partitioned by normal lane ownership.
-3. **CPU playout portfolio**: 32 hard-tabu random playouts plus 4
+3. **CPU playout portfolio** runs up to 32 hard-tabu random playouts plus 4
    full-support soft-tabu playouts per unproven root (`playoutRoot` and
-   `playoutRootSoft`) owned by the lane. The original high-quality policy is
-   preserved; the supplement removes its zero-probability blind spot.
+   `playoutRootSoft`) owned by the lane. Each batch saves improving lines as
+   it plays and stops at zero. GPU results still require a CPU replay.
 4. **GPU second-ply assist** (lane 0 when WebGPU is active): WASM exports up
    to 4096 legal boards after two moves. A small GPU feature kernel ranks them
    by progress/connectivity features and keeps two candidates per root. WASM
@@ -255,8 +256,7 @@ heuristic or malformed line into a score or proof.
    heap, so continuous search also supplies private per-root passes (below)
    rather than assuming that initial inclusion prevents starvation.
    A pass over a full board costs roughly `width × 60 layers × 25 children`
-   evaluations; on the development benchmark the optimized core processes
-   about 1.9–2.0 M considered children/s. Proven roots are omitted, and a
+   evaluations. Proven roots are omitted, and a
    remaining-count lower bound rejects hopeless children before board copy,
    removal, collapse and evaluation.
    Global passes start with only the roots assigned to this lane
@@ -396,6 +396,23 @@ heuristic or malformed line into a score or proof.
    so the top list only ever gets more reliable with time; any player move
    restarts analysis on the new position (stale results discarded by id).
 
+### Short searches for a clear
+
+On boards above 88 cells, satellite workers try up to 512 short searches
+after the width-8 beam if a clear is known, or after width 32 otherwise.
+The primary keeps widening. If any unresolved child still exceeds 88 cells
+after the row search, all lanes split another 16,384 attempts (rounded up
+per lane) before the virtual-child audit. Trial numbers interleave by lane.
+After the first clear, trials rotate over the open zero-bound rows.
+The pool can reuse any new line through its normal replay checks.
+
+Each trial uses the eighth clear-seek slot for at most 160 expansions.
+`contactPriority` estimates new vertical joins and the net change in
+horizontal contacts as surviving cells drop. It favors short columns
+slightly and mixes in seeded noise. Neighbor columns can also drop, so this
+estimate only orders moves. A cancelled trial supplies no proof of a miss.
+Transplant repairs use the same slot after cancellation.
+
 ### Clear seek in the schedule
 
 The clear seek (Section 6) is a target search: "is there a line that ends at
@@ -526,15 +543,20 @@ changing anything, run the harness and update the defaults in
 The beam counter is the number of legal children considered. The optimized
 child path preserves the exact JS rules while avoiding redundant work:
 
-* enumeration retains each legal component's member cells, so selecting it
-  clears known cells instead of flood-filling the same group again;
-* generic removal clears a cell as soon as it enters the flood stack, using
-  the zero as its visited mark;
-* removal accumulates a touched-column mask. Vertical gravity scans only
-  those columns, and horizontal compaction runs only if one became empty;
-* gravity leaves an already normalized prefix in place and moves/clears cells
-  only after the first gap, avoiding a clear-and-rewrite pair for every
-  occupied cell;
+* A bit represents a matching pair above or to the right of a cell.
+  Three 48-bit strips cover the board. The lowest remaining edge starts
+  the next group. Flooding crosses strip boundaries in both directions
+  until no new bit appears. Groups and their members stay in ascending
+  cell order. Evaluation counts singles by subtracting all group sizes
+  from the occupied count, and fragmentation by subtracting the number
+  of present colors from the component count.
+* A touched-column mask limits gravity to changed columns. The SIMD build
+  uses the 12 occupancy bits to select one of 4,096 stable shuffles. The
+  scalar build compacts in place. Both close empty columns in order.
+* Every click removes one color. Subtract the group size from its byte in
+  the packed histogram. SIMD compares parent and child in nine vectors and
+  updates the Zobrist key for every changed byte, including column shifts.
+  Deterministic beams defer hashing until a child can enter the heap.
 * each beam node carries its remaining count. With nonnegative evaluation
   weights, `childRemaining` is a cheap evaluation lower bound; once the heap
   is full, children that cannot enter it or improve a terminal root score are
@@ -560,6 +582,22 @@ score 0 is self-proving, while separator positions can also prove positive
 scores without enumeration. Proven roots are removed from subsequent beam,
 CPU-playout and GPU-playout work.
 
+### Skipping duplicate click orders
+
+Suppose a left-to-right search has reached move B. If a legal reply A
+ends at least two columns left of B's first column, an untouched column
+separates the groups. Neither removal can change the other group. Even
+when columns disappear, the surviving cells keep the same order, so A
+then B reaches the same board. The earlier sibling A already failed to
+improve the current cutoff. The search can skip B then A.
+
+This requires the entire group A to be left of the gap. It also requires
+coverage of A at the parent. Restricted root sets cannot use the shortcut
+on their first reply. Guided searches and randomized orders disable it.
+A frame with all replies covered must backtrack without scoring a terminal.
+
+### Branch and bound
+
 Budgeted branch & bound DFS (`exactBegin`/`exactStep`/`exactMerge`):
 
 * upper bound: best line already known from the beams (start value);
@@ -572,7 +610,7 @@ Budgeted branch & bound DFS (`exactBegin`/`exactStep`/`exactMerge`):
   overwritten by that pass. Replacement or a protected full bucket can cause
   re-expansion but never an invalid prune;
 * child boards are generated directly in the next explicit-stack frame, and
-  remaining count, lower bound and hash are fused into one board scan;
+  the frame retains its hash, histogram, lower bound and remaining count;
 * explicit stack, budget-limited and resumable in chunks, so it never
   blocks the worker loop.
 
@@ -745,8 +783,9 @@ mode bits are exported WASM globals; the worker reads them from the binary.
 * **Move order.** By default: a move that removes a whole color, then the
   other colors, then the dominant color; larger groups first. Mode bits select
   board scan order (as the threshold solver), no deferral of the dominant
-  color, or a seeded shuffle inside each class. A value-table policy move
-  goes first.
+  color, contact priority, or a seeded shuffle inside each class. A value-table
+  policy move goes first except in the strict scan used to skip duplicate
+  orders on boards with at most 88 cells.
 * **Guided order (transplant).** Each cell keeps the identity of its square on
   the analysis board. A known line of another root gives each identity the
   index of the move that removes it; moves are then ordered by the smallest
@@ -785,7 +824,7 @@ no-zero proof of benchmark case 1 takes 25 M with seven frontiers).
 * Every second frontier follows a guide: for the position search the best
   near misses of any row, for a row search the lines at or below its target.
   Each restart takes the next guide in turn.
-* The eighth slot runs the transplant repairs.
+* The eighth slot alternates between transplant repairs and short contact searches.
 
 The suite `clear seek decisions agree with exhaustive small-board values`
 checks every scope, move order and the interleaved slots against brute force,
@@ -794,15 +833,15 @@ decides nothing about the whole position.
 
 ### Value solver (`vsBegin` / `vsStep` / `vsBuildLine`)
 
-The B&B solvers prune by bound, which makes their transposition entries
-context-dependent — fine for one proof, wasteful for many. The **value
-solver** instead computes context-free minimax values with memoization. A
-frame normally evaluates every child, but finalizes early when a resolved
-child reaches that board's admissible lower bound: no remaining child can do
-better, so the stored value is still exact. Values, a best move and the
-state's remaining count are stored in a persistent, four-way memo. The primary
-lane uses 2^23 entries (`VTT`, 104 MiB across
-keys/data/occupancy/depth/generation); compact
+The value solver passes the best score found at any ancestor down to
+its descendants. A completed frame that beats this cutoff has an exact
+value and a best move. A frame that cannot improve it proves only a lower
+bound equal to the cutoff. The solver stores that bound as a threshold
+certificate. This distinction keeps the memo valid when another root
+reaches the same board with a different cutoff. The top frame starts
+without a cutoff, so completion returns an exact score.
+
+The primary lane uses 2^23 entries (128 MiB at 16 bytes per entry). Compact
 satellites use 2^22 entries. Full buckets first reclaim entries that are
 unreachable from the current analysis root or untouched since an earlier
 position (the generation policy above), then evict the lowest-remaining live
@@ -1244,7 +1283,7 @@ all-moves proof from `onMergedResult` (replaying every accepted line through
 release gate to two builds. `docs/ENGINE_IMPROVEMENT_LOG.md` records every
 measured change.
 
-The four committed binaries are each about 16 KB on disk:
+The four committed binaries are each about 31 KB on disk:
 `engine.wasm`, `engine-scalar.wasm`, `engine-lane.wasm` and
 `engine-lane-scalar.wasm`. A primary worker first tries the SIMD primary and a
 satellite first tries the SIMD compact binary; either falls back to its scalar
@@ -1265,7 +1304,7 @@ static imports/WASM URL, and the E2E singleton import whenever an engine graph
 interface changes. This prevents a long-lived browser cache from linking a
 new worker against an older helper module or WASM binary.
 
-Current reference numbers (this machine, 2026-07-13): the deterministic
+Historical reference numbers (this machine, 2026-07-13): the deterministic
 single-WASM benchmark is ~1.96 M CPU positions/s in both SIMD and scalar
 builds (the measured corpus is not dominated by the SIMD-counted operation).
 On a hard live browser fixture, the 16-lane pool plus continuous GPU pump

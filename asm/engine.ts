@@ -64,7 +64,7 @@ let EVAL_EXTRAS_NONNEGATIVE: bool = true;
 const IO = new StaticArray<u8>(16384);          // JS <-> WASM exchange buffer
 const ROOT_BOARD = new StaticArray<u8>(CELLS);  // the position under analysis
 
-const ZOB = new StaticArray<u64>(CELLS * COLORS);
+const ZOB = new StaticArray<u64>(CELLS * 8);
 const CELL_COL_BIT = new StaticArray<u16>(CELLS);
 
 // shared scan scratch
@@ -195,7 +195,7 @@ function initZobrist(): void {
         let z = s;
         z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9;
         z = (z ^ (z >> 27)) * 0x94D049BB133111EB;
-        unchecked(ZOB[i] = z ^ (z >> 31));
+        unchecked(ZOB[(i / COLORS) * 8 + i % COLORS + 1] = z ^ (z >> 31));
     }
     for (let cell = 0; cell < CELLS; cell++) {
         const bit: u32 = <u32>1 << <u32>(cell / SIZE);
@@ -261,13 +261,37 @@ function floodFill(bd: usize, start: i32): i32 {
     return count;
 }
 
+// A 12-bit occupancy mask fully determines stable downward gravity.
+// Index 255 in a swizzle zeros the trailing rows. The very same masks
+// work for color cells and the identity labels of a guided search.
+const GRAVITY = new StaticArray<u8>(ASC_FEATURE_SIMD ? (1 << SIZE) * 16 : 0);
+if (ASC_FEATURE_SIMD) {
+    memory.fill(pu8(GRAVITY), 255, (1 << SIZE) * 16);
+    for (let mask = 1; mask < (1 << SIZE); mask++) {
+        let at = mask * 16;
+        for (let bits = mask; bits; bits &= bits - 1) {
+            unchecked(GRAVITY[at++] = <u8>i32.ctz(bits));
+        }
+    }
+}
+
 // gravity down inside columns, then compact non-empty columns left;
 // equivalent to collapseDown + collapseLeft of board.js
 function collapse(bd: usize, touched: u32): void {
     let emptiedColumn = false;
-    for (let col = 0; col < SIZE; col++) {
-        if (!(touched & (1 << col))) continue;
+    while (touched) {
+        const col = i32.ctz(touched);
+        touched &= touched - 1;
         const base = bd + <usize>(col * SIZE);
+        if (ASC_FEATURE_SIMD) {
+            const cells = v128.load32_lane(base + 8, v128.load64_zero(base), 2);
+            const mask = i8x16.bitmask(i8x16.ne(cells, i8x16.splat(0)));
+            const packed = i8x16.swizzle(cells, v128.load(pu8(GRAVITY) + <usize>(mask * 16)));
+            v128.store64_lane(base, packed, 0);
+            v128.store32_lane(base + 8, packed, 2);
+            if (!mask) emptiedColumn = true;
+            continue;
+        }
         let row = 0;
         for (let j = 0; j < SIZE; j++) {
             const v = load<u8>(base + <usize>j);
@@ -343,54 +367,114 @@ function applyMove(bd: usize, cell: i32): i32 {
     return size;
 }
 
-// all clickable groups in board.js scan order (ascending cell index, rep = first
-// cell met by the scan); fills REPS/REP_COLORS/REP_SIZES, returns group count
-function enumerateGroups(bd: usize): i32 {
-    memory.fill(pu8(VISITED), 0, CELLS);
-    let count = 0;
-    let memberCount = 0;
-
-    for (let cell = 0; cell < CELLS; cell++) {
-        if (unchecked(VISITED[cell])) continue;
-        const color = cellAt(bd, cell);
-        if (color == 0) continue;
-
-        unchecked(VISITED[cell] = 1);
-        unchecked(STACK[0] = <u8>cell);
-        const memberOff = memberCount;
-        let sp = 1, size = 0;
-        while (sp > 0) {
-            const c = <i32>unchecked(STACK[--sp]);
-            size++;
-            unchecked(ENUM_CELLS[memberCount++] = <u8>c);
-            const row = c % SIZE;
-            if (c >= SIZE && cellAt(bd, c - SIZE) == color && !unchecked(VISITED[c - SIZE])) {
-                unchecked(VISITED[c - SIZE] = 1); unchecked(STACK[sp++] = <u8>(c - SIZE));
-            }
-            if (c < CELLS - SIZE && cellAt(bd, c + SIZE) == color && !unchecked(VISITED[c + SIZE])) {
-                unchecked(VISITED[c + SIZE] = 1); unchecked(STACK[sp++] = <u8>(c + SIZE));
-            }
-            if (row > 0 && cellAt(bd, c - 1) == color && !unchecked(VISITED[c - 1])) {
-                unchecked(VISITED[c - 1] = 1); unchecked(STACK[sp++] = <u8>(c - 1));
-            }
-            if (row < SIZE - 1 && cellAt(bd, c + 1) == color && !unchecked(VISITED[c + 1])) {
-                unchecked(VISITED[c + 1] = 1); unchecked(STACK[sp++] = <u8>(c + 1));
-            }
+// Bit i denotes an equal, occupied edge up or right from cell i.
+// Four 12-cell columns fit in three SIMD loads. Mask off column tops
+// and zero-pad the last neighbor load at the board edge.
+const STRIP: u64 = 0xFFFFFFFFFFFF;
+const UP: u64 = 0x7FF7FF7FF7FF;
+@inline
+function edges(bd: usize, delta: i32, last: bool): u64 {
+    let mask: u64 = 0;
+    if (ASC_FEATURE_SIMD) {
+        for (let i = 0; i < 48; i += 16) {
+            const p = bd + <usize>i;
+            const a = v128.load(p);
+            const b = last && i == 32
+                ? (delta == SIZE ? v128.load32_zero(p + SIZE)
+                    : i8x16.shuffle(a, a, 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,0))
+                : v128.load(p + <usize>delta);
+            const equal = v128.andnot(i8x16.eq(a, b), i8x16.eq(a, i8x16.splat(0)));
+            mask |= <u64>i8x16.bitmask(equal) << i;
         }
-
-        if (size >= 2 && count < MAX_ROOTS) {
-            unchecked(REPS[count] = <u8>cell);
-            unchecked(REP_COLORS[count] = color);
-            unchecked(REP_SIZES[count] = <u8>size);
-            unchecked(REP_OFFSETS[count] = <u8>memberOff);
-            count++;
-        } else {
-            // Only playable components need retained members. Reuse the slot
-            // occupied by a singleton for the next component.
-            memberCount = memberOff;
+    } else {
+        // With colors 0..5 no byte overflows when adding 127.
+        // Its high bit then signals nonzero. Pack eight flags at once.
+        const bias: u64 = 0x7F7F7F7F7F7F7F7F;
+        const end = last && delta == SIZE ? 40 : 48;
+        for (let i = 0; i < end; i += 8) {
+            const p = bd + <usize>i;
+            const a = load<u64>(p);
+            const b = last && i + delta > 40
+                ? (delta == SIZE ? <u64>load<u32>(p + SIZE) : a >> 8)
+                : load<u64>(p + <usize>delta);
+            const flags = ((a + bias) & ~((a ^ b) + bias) & ~bias) >> 7;
+            mask |= ((flags * 0x0102040810204080) >> 56) << i;
         }
     }
+    return delta == 1 ? mask & UP : mask;
+}
 
+@inline
+function grow(bits: u64, up: u64, right: u64): u64 {
+    return bits | ((bits & up) << 1) | ((bits >> 1) & up)
+        | ((bits & right) << SIZE) | ((bits >> SIZE) & right);
+}
+
+@inline
+function emitMembers(bits: u64, base: i32, at: i32): i32 {
+    while (bits != 0) {
+        unchecked(ENUM_CELLS[at++] = <u8>(base + <i32>i64.ctz(bits)));
+        bits &= bits - 1;
+    }
+    return at;
+}
+
+// Every playable component starts at its lowest forward edge. No scan of
+// single cells is needed. A component can cross a seam in either direction,
+// even returning to an earlier column through a different row.
+// Evaluation needs only totals and must preserve the parent's move list.
+let pairedColors: i32 = 0;
+let pairedCells: i32 = 0;
+function enumerateGroups(bd: usize, evaluate: bool = false): i32 {
+    const u0 = edges(bd, 1, false), h0 = edges(bd, SIZE, false);
+    const u1 = edges(bd + 48, 1, false), h1 = edges(bd + 48, SIZE, false);
+    const u2 = edges(bd + 96, 1, true), h2 = edges(bd + 96, SIZE, true);
+    let x = u0 | h0, y = u1 | h1, z = u2 | h2;
+    let count = 0, members = 0, colors = 0;
+    while ((x | y | z) != 0) {
+        let a: u64 = 0, b: u64 = 0, c: u64 = 0;
+        let rep: i32;
+        if (x != 0) { a = x & -x; rep = <i32>i64.ctz(x); }
+        else if (y != 0) { b = y & -y; rep = 48 + <i32>i64.ctz(y); }
+        else { c = z & -z; rep = 96 + <i32>i64.ctz(z); }
+        for (;;) {
+            const aa = a, bb = b, cc = c;
+            if (a != 0) {
+                a = grow(a, u0, h0);
+                b |= a >> 48;
+                a &= STRIP;
+            }
+            if (b != 0) {
+                b = grow(b, u1, h1);
+                a |= (b << 36) & h0;
+                c |= b >> 48;
+                b &= STRIP;
+            }
+            if (c != 0) {
+                c = grow(c, u2, h2);
+                b |= (c << 36) & h1;
+            }
+            if (((a ^ aa) | (b ^ bb) | (c ^ cc)) == 0) break;
+        }
+        x &= ~a; y &= ~b; z &= ~c;
+        const color = cellAt(bd, rep);
+        if (evaluate) {
+            colors |= 1 << color;
+            members += <i32>(i64.popcnt(a) + i64.popcnt(b) + i64.popcnt(c));
+        } else {
+            const off = members;
+            members = emitMembers(a, 0, members);
+            members = emitMembers(b, 48, members);
+            members = emitMembers(c, 96, members);
+            unchecked(REPS[count] = <u8>rep);
+            unchecked(REP_COLORS[count] = color);
+            unchecked(REP_OFFSETS[count] = <u8>off);
+            unchecked(REP_SIZES[count] = <u8>(members - off));
+        }
+        count++;
+    }
+    pairedColors = colors;
+    pairedCells = members;
     return count;
 }
 
@@ -419,8 +503,6 @@ let evalHasMoves: bool = false;
 let evalLower: i32 = 0;
 
 const colorTotal = new StaticArray<i32>(COLORS + 1);
-const colorComps = new StaticArray<i32>(COLORS + 1);
-const colorHasPair = new StaticArray<i32>(COLORS + 1);
 
 // A slab separated by color-disjoint cuts cannot ever interact with outside
 // columns. If it has no legal pair now, no move can change it, so every cell
@@ -766,73 +848,23 @@ function potentialRemovalLower(bd: usize): i32 {
 
 // heuristic value of a board, lower is better; fills evalRemaining, evalHash
 // and evalHasMoves as side products of the same scan
-function evalBoard(bd: usize, noiseSeed: u32): f32 {
-    memory.fill(pu8(VISITED), 0, CELLS);
-    for (let c = 0; c <= COLORS; c++) {
-        unchecked(colorTotal[c] = 0);
-        unchecked(colorComps[c] = 0);
-        unchecked(colorHasPair[c] = 0);
-    }
-
-    let remaining = 0;
-    let hash: u64 = 0;
-    let singles = 0;
-    let hasMoves = false;
-
-    for (let cell = 0; cell < CELLS; cell++) {
-        const color = cellAt(bd, cell);
-        if (color != 0) {
-            remaining++;
-            hash ^= unchecked(ZOB[cell * COLORS + <i32>color - 1]);
-        }
-        if (unchecked(VISITED[cell]) || color == 0) continue;
-
-        unchecked(VISITED[cell] = 1);
-        unchecked(STACK[0] = <u8>cell);
-        let sp = 1, size = 0;
-        while (sp > 0) {
-            const c = <i32>unchecked(STACK[--sp]);
-            size++;
-            const row = c % SIZE;
-            if (c >= SIZE && cellAt(bd, c - SIZE) == color && !unchecked(VISITED[c - SIZE])) {
-                unchecked(VISITED[c - SIZE] = 1); unchecked(STACK[sp++] = <u8>(c - SIZE));
-            }
-            if (c < CELLS - SIZE && cellAt(bd, c + SIZE) == color && !unchecked(VISITED[c + SIZE])) {
-                unchecked(VISITED[c + SIZE] = 1); unchecked(STACK[sp++] = <u8>(c + SIZE));
-            }
-            if (row > 0 && cellAt(bd, c - 1) == color && !unchecked(VISITED[c - 1])) {
-                unchecked(VISITED[c - 1] = 1); unchecked(STACK[sp++] = <u8>(c - 1));
-            }
-            if (row < SIZE - 1 && cellAt(bd, c + 1) == color && !unchecked(VISITED[c + 1])) {
-                unchecked(VISITED[c + 1] = 1); unchecked(STACK[sp++] = <u8>(c + 1));
-            }
-        }
-
-        const ci = <i32>color;
-        unchecked(colorTotal[ci] = unchecked(colorTotal[ci]) + size);
-        unchecked(colorComps[ci] = unchecked(colorComps[ci]) + 1);
-        if (size == 1) {
-            singles++;
-        } else {
-            hasMoves = true;
-            unchecked(colorHasPair[ci] = 1);
-        }
-    }
-
+function evalBoard(bd: usize, noiseSeed: u32, prepared: bool = false): f32 {
+    if (!prepared) scanExactStats(bd);
+    const remaining = statRemaining;
+    const hash = statHash;
+    const groups = enumerateGroups(bd, true);
+    const singles = remaining - pairedCells;
     evalRemaining = remaining;
     evalHash = hash;
-    evalHasMoves = hasMoves;
+    evalHasMoves = groups != 0;
 
-    let singletonColors = 0;
-    let frag = 0;   // components beyond the first, per color
-    let frozen = 0; // cells of colors with >= 2 cells but no playable pair anywhere:
-                    // only a gravity merge can save them, most end up as leftovers
+    const singletonColors = statSingletonLower;
+    let frag = groups + singles;
+    let frozen = 0;
     for (let c = 1; c <= COLORS; c++) {
         const total = unchecked(colorTotal[c]);
-        if (total == 1) singletonColors++;
-        else if (total > 1 && !unchecked(colorHasPair[c])) frozen += total;
-        const comps = unchecked(colorComps[c]);
-        if (comps > 1) frag += comps - 1;
+        if (total > 0) frag--;
+        if (total > 1 && !(pairedColors & (1 << c))) frozen += total;
     }
 
     const forced = remaining <= PERMANENT_BEAM_REMAINING
@@ -879,7 +911,7 @@ function boardHash(bd: usize): u64 {
     let hash: u64 = 0;
     for (let cell = 0; cell < CELLS; cell++) {
         const color = cellAt(bd, cell);
-        if (color != 0) hash ^= unchecked(ZOB[cell * COLORS + <i32>color - 1]);
+        if (color != 0) hash ^= unchecked(ZOB[cell * 8 + <i32>color]);
     }
     return hash;
 }
@@ -1046,16 +1078,44 @@ function reportTerminal(root: i32, final: i32, parentEdge: u32, lastMove: i32): 
 // greedy rollout — instant baseline score for a root move (largest group first)
 // ---------------------------------------------------------------------------
 
+// Different orders of the first two clicks often leave exactly the
+// same board. Greedy choice is deterministic from there. Cache just
+// the suffix so every root keeps its own prefix. The hash selects a
+// slot only, all 144 bytes must match before reusing a line.
+const GREEDY_CAP = 1024;
+const GREEDY_BOARDS = new StaticArray<u8>(GREEDY_CAP * CELLS);
+const GREEDY_LINES = new StaticArray<u8>(GREEDY_CAP * LINE_MAX);
+const GREEDY_LENGTH = new StaticArray<u8>(GREEDY_CAP);
+const GREEDY_FINAL = new StaticArray<u8>(GREEDY_CAP);
+
+function savePlayout(root: i32, len: i32, final: i32): void {
+    if (final < unchecked(ROOT_BEST[root])) {
+        unchecked(ROOT_BEST[root] = final);
+        unchecked(ROOT_LINE_LEN[root] = <u8>len);
+        memory.copy(pu8(ROOT_LINES) + <usize>(root * LINE_MAX), pu8(PLAYOUT_LINE), len);
+        rootScoreImproved(root);
+    }
+}
+
 // PLAYOUT_BOARD and PLAYOUT_LINE[0..len) hold a legal partial line on entry.
 // Returns whether at least one continuation move existed.
-function greedyContinue(root: i32, len: i32): bool {
-    let moved = false;
+function greedyContinue(root: i32, len: i32, hash: u64): bool {
+    const slot = <i32>hash & (GREEDY_CAP - 1);
+    const board = pu8(GREEDY_BOARDS) + <usize>(slot * CELLS);
+    const line = pu8(GREEDY_LINES) + <usize>(slot * LINE_MAX);
+    const cached = <i32>unchecked(GREEDY_LENGTH[slot]);
+    if (cached && memory.compare(board, pu8(PLAYOUT_BOARD), CELLS) == 0) {
+        memory.copy(pu8(PLAYOUT_LINE) + <usize>len, line, cached);
+        savePlayout(root, len + cached, <i32>unchecked(GREEDY_FINAL[slot]));
+        return true;
+    }
+    memory.copy(board, pu8(PLAYOUT_BOARD), CELLS);
+    const start = len;
     while (len < LINE_MAX) {
         const n = enumerateGroups(pu8(PLAYOUT_BOARD));
         if (n == 0) break;
         nodesExpanded++;
         cpuPlayoutPositions++;
-        moved = true;
 
         let best = 0;
         for (let g = 1; g < n; g++) {
@@ -1069,20 +1129,18 @@ function greedyContinue(root: i32, len: i32): bool {
     cpuPlayouts++;
 
     const final = boardRemaining(pu8(PLAYOUT_BOARD));
-    if (final < unchecked(ROOT_BEST[root])) {
-        unchecked(ROOT_BEST[root] = final);
-        unchecked(ROOT_LINE_LEN[root] = <u8>len);
-        memory.copy(pu8(ROOT_LINES) + <usize>(root * LINE_MAX), pu8(PLAYOUT_LINE), len);
-        rootScoreImproved(root);
-    }
-    return moved;
+    unchecked(GREEDY_LENGTH[slot] = <u8>(len - start));
+    unchecked(GREEDY_FINAL[slot] = <u8>final);
+    memory.copy(line, pu8(PLAYOUT_LINE) + <usize>start, len - start);
+    savePlayout(root, len, final);
+    return len > start;
 }
 
 // PLAYOUT_BOARD holds the child board after the root move on entry. A child
 // without any move is terminal: its remaining count is its exact value.
 function greedyRollout(root: i32): void {
     unchecked(PLAYOUT_LINE[0] = unchecked(ROOT_REP[root]));
-    if (!greedyContinue(root, 1)) markRootExactValue(root, unchecked(ROOT_BEST[root]));
+    if (!greedyContinue(root, 1, statHash)) markRootExactValue(root, unchecked(ROOT_BEST[root]));
 }
 
 // ---------------------------------------------------------------------------
@@ -1246,7 +1304,7 @@ export function probeRootPrefixTable(k: i32, prefixLen: i32): i32 {
         scanExactStats(pu8(PLAYOUT_BOARD));
         strengthenExactStats(pu8(PLAYOUT_BOARD));
         if (statLower < childLower) childLower = statLower;
-        greedyContinue(k, len + 1);
+        greedyContinue(k, len + 1, statHash);
         if (unchecked(ROOT_EXACT[k]) != 0) break;
     }
     if (prefixLen == 0 && unchecked(ROOT_EXACT[k]) == 0) raiseRootLower(k, childLower);
@@ -1636,6 +1694,8 @@ export function beamStep(budget: i32): i32 {
         if (unchecked(ROOT_EXACT[nodeRoot])) continue;
 
         const groups = enumerateGroups(bd);
+        scanExactStats(bd);
+        const counts = statCounts, hash = statHash;
         nodesExpanded += <u64>groups;
         beamPositions += <u64>groups;
         spent += groups > 0 ? groups : 1;
@@ -1657,7 +1717,11 @@ export function beamStep(budget: i32): i32 {
             memory.copy(pu8(SCRATCH), bd, CELLS);
             applyEnumeratedMove(pu8(SCRATCH), g);
 
-            const value = evalBoard(pu8(SCRATCH), passNoise);
+            const color = <i32>unchecked(REP_COLORS[g]);
+            installCounts(counts - (<u64>unchecked(REP_SIZES[g]) << (color * 8)), childRemaining);
+            // Deterministic passes only need keys for heap candidates.
+            if (passNoise != 0) statHash = childHash(bd, pu8(SCRATCH), hash);
+            const value = evalBoard(pu8(SCRATCH), passNoise, true);
 
             if (!evalHasMoves) {
                 reportTerminal(nodeRoot, evalRemaining, nodeEdge, move);
@@ -1675,7 +1739,7 @@ export function beamStep(budget: i32): i32 {
                 continue;
             }
 
-            if (!dedupInsert(evalHash)) continue;
+            if (!dedupInsert(passNoise != 0 ? evalHash : childHash(bd, pu8(SCRATCH), hash))) continue;
 
             let slot: i32;
             if (heapSize < passWidth) {
@@ -1728,10 +1792,8 @@ function dominantColor(bd: usize): i32 {
 
 let playoutLastLen: i32 = 0;
 
-// one playout from PLAYOUT_BOARD with the given seed; returns final remaining;
-// when record is true, moves are appended to PLAYOUT_LINE after the caller's
-// already-recorded root/prefix. The legacy root and direct-test paths pass 1.
-function playoutRun(seed: u32, record: bool, tabu: i32, soft: bool, lineStart: i32): i32 {
+// Complete the caller's root/prefix, recording the suffix as we go.
+function playoutRun(seed: u32, tabu: i32, soft: bool, lineStart: i32): i32 {
     rngSeed(seed);
     let len = lineStart;
     cpuPlayouts++;
@@ -1776,7 +1838,7 @@ function playoutRun(seed: u32, record: bool, tabu: i32, soft: bool, lineStart: i
         }
 
         const move = <i32>unchecked(REPS[pick]);
-        if (record && len < LINE_MAX) unchecked(PLAYOUT_LINE[len] = <u8>move);
+        if (len < LINE_MAX) unchecked(PLAYOUT_LINE[len] = <u8>move);
         len++;
         applyEnumeratedMove(pu8(PLAYOUT_BOARD), pick);
     }
@@ -1799,26 +1861,14 @@ function playoutRootPrefixMode(
     const tabu = dominantColor(pu8(PLAYOUT_START));
 
     let minFinal = NO_SCORE;
-    let minSeed: u32 = 0;
+    writeRootPrefixLine(k, prefixLen);
     for (let i = 0; i < n; i++) {
         memory.copy(pu8(PLAYOUT_BOARD), pu8(PLAYOUT_START), CELLS);
-        const final = playoutRun(seedBase + <u32>i, false, tabu, soft, lineStart);
+        const final = playoutRun(seedBase + <u32>i, tabu, soft, lineStart);
         if (final < minFinal) {
             minFinal = final;
-            minSeed = seedBase + <u32>i;
-        }
-    }
-
-    if (minFinal < unchecked(ROOT_BEST[k])) {
-        // replay the winning seed, recording the line
-        memory.copy(pu8(PLAYOUT_BOARD), pu8(PLAYOUT_START), CELLS);
-        writeRootPrefixLine(k, prefixLen);
-        const check = playoutRun(minSeed, true, tabu, soft, lineStart);
-        if (check == minFinal) {
-            unchecked(ROOT_BEST[k] = minFinal);
-            unchecked(ROOT_LINE_LEN[k] = <u8>playoutLastLen);
-            memory.copy(pu8(ROOT_LINES) + <usize>(k * LINE_MAX), pu8(PLAYOUT_LINE), playoutLastLen);
-            rootScoreImproved(k);
+            savePlayout(k, playoutLastLen, final);
+            if (final == 0) break;
         }
     }
 
@@ -1858,7 +1908,7 @@ export function playoutVerify(k: i32, seed: u32, claimed: i32): i32 {
     memory.copy(pu8(PLAYOUT_BOARD), pu8(ROOT_BOARD), CELLS);
     applyMove(pu8(PLAYOUT_BOARD), <i32>unchecked(ROOT_REP[k]));
     unchecked(PLAYOUT_LINE[0] = unchecked(ROOT_REP[k]));
-    const final = playoutRun(seed, true, dominantColor(pu8(PLAYOUT_BOARD)), false, 1);
+    const final = playoutRun(seed, dominantColor(pu8(PLAYOUT_BOARD)), false, 1);
 
     if (final != claimed) return 0;
 
@@ -2062,35 +2112,101 @@ let statLower: i32 = 0;
 let statSingletonLower: i32 = 0;
 let statHash: u64 = 0;
 
-// One board pass for the three exact-search side products that used to be
-// computed independently. Counts give the singleton lower bound, occupied
-// cells give the terminal score, and positions/colors give the TT key.
+// A move consumes cells of exactly one color. Keep five byte counts
+// in each suspended frame. A child subtracts once without borrowing.
+let statCounts: u64 = 0;
+const EX_COUNTS = new StaticArray<u64>(EXACT_STACK);
+
+@inline
+function installCounts(counts: u64, remaining: i32): void {
+    statCounts = counts;
+    statRemaining = remaining;
+    let singles = 0;
+    for (let c = 1; c <= COLORS; c++) {
+        const n = <i32>(counts >> (c * 8)) & 255;
+        unchecked(colorTotal[c] = n);
+        singles += <i32>(n == 1);
+    }
+    statSingletonLower = singles;
+    statLower = singles;
+}
+
 function scanExactStats(bd: usize): void {
-    for (let c = 0; c <= COLORS; c++) unchecked(colorTotal[c] = 0);
+    let counts: u64 = 0, hash: u64 = 0;
     let remaining = 0;
-    let hash: u64 = 0;
     for (let cell = 0; cell < CELLS; cell++) {
         const c = <i32>cellAt(bd, cell);
         if (c != 0) {
             remaining++;
-            unchecked(colorTotal[c] = unchecked(colorTotal[c]) + 1);
-            hash ^= unchecked(ZOB[cell * COLORS + c - 1]);
+            counts += <u64>1 << (c * 8);
+            hash ^= unchecked(ZOB[cell * 8 + c]);
         }
     }
-    let singletonLower = 0;
-    for (let c = 1; c <= COLORS; c++) {
-        if (unchecked(colorTotal[c]) == 1) singletonLower++;
-    }
-    statRemaining = remaining;
-    statSingletonLower = singletonLower;
-    statLower = singletonLower;
+    installCounts(counts, remaining);
     statHash = hash;
+}
+
+// Gravity and column closing can move cells well beyond the group.
+// Compare the finished boards so the incremental key also covers every
+// shift. Entry zero in each eight-key row contributes nothing.
+function childHash(parent: usize, child: usize, hash: u64): u64 {
+    if (!ASC_FEATURE_SIMD) return boardHash(child);
+    for (let i = 0; i < CELLS; i += 16) {
+        let changed = i8x16.bitmask(i8x16.ne(v128.load(parent + <usize>i),
+            v128.load(child + <usize>i)));
+        while (changed != 0) {
+            const cell = i + i32.ctz(changed);
+            hash ^= unchecked(ZOB[cell * 8 + <i32>cellAt(parent, cell)])
+                ^ unchecked(ZOB[cell * 8 + <i32>cellAt(child, cell)]);
+            changed &= changed - 1;
+        }
+    }
+    return hash;
+}
+
+@inline
+function childStats(child: usize, move: i32, size: i32, counts: u64, remaining: i32, hash: u64): void {
+    // Both DFS arenas store consecutive depths in consecutive boards.
+    const parent = child - CELLS;
+    const c = <i32>cellAt(parent, move);
+    installCounts(counts - (<u64>size << (c * 8)), remaining - size);
+    statHash = childHash(parent, child, hash);
+}
+
+function applyExactChild(frame: i32, child: usize, move: i32): void {
+    const size = applyMove(child, move);
+    childStats(child, move, size, unchecked(EX_COUNTS[frame]),
+        <i32>unchecked(EX_REMAINING[frame]), unchecked(EX_HASH[frame]));
 }
 
 // Root scans are rare and seed every descendant, so pay for the full
 // separator fixed point there. Descendants inherit this bound monotonically.
 function strengthenExactStats(bd: usize): void {
     statLower = permanentLower(bd);
+}
+
+// In left-to-right DFS all earlier siblings have already failed to
+// improve the current cutoff. A group strictly left of the last click
+// with an intervening column commutes with it. Neither click can change
+// the other's group, even if columns disappear. The reverse order was
+// covered by an earlier sibling, so this continuation also fails.
+// ENUM_CELLS is sorted within each group. Check its last cell, since a
+// group starting far to the left can still extend into the changed area.
+@inline
+function commutesLeft(g: i32, previous: i32): bool {
+    const end = <i32>unchecked(REP_OFFSETS[g]) + <i32>unchecked(REP_SIZES[g]);
+    return <i32>unchecked(ENUM_CELLS[end - 1]) < (previous / SIZE - 1) * SIZE;
+}
+
+// Keep COUNT intact. When every continuation is covered we must
+// backtrack, not score a nonterminal board as a finished game.
+@inline
+function firstUncovered(frame: i32, n: i32): i32 {
+    if (frame == 0) return 0;
+    const previous = <i32>unchecked(EX_MOVE[frame - 1]);
+    let start = 0;
+    while (start < n && commutesLeft(start, previous)) start++;
+    return start;
 }
 
 function exPush(bd: usize, forcedMove: i32): void {
@@ -2110,9 +2226,11 @@ function exPush(bd: usize, forcedMove: i32): void {
     }
     memory.copy(pu8(EX_REPS) + <usize>(frame * MAX_ROOTS), pu8(REPS), n);
     unchecked(EX_COUNT[frame] = n);
-    unchecked(EX_CURSOR[frame] = 0);
+    unchecked(EX_CURSOR[frame] = exSeek ? 0 : firstUncovered(frame, n));
     unchecked(EX_LOWER[frame] = <u8>statLower);
+    unchecked(EX_COUNTS[frame] = statCounts);
     unchecked(EX_REMAINING[frame] = <u8>statRemaining);
+    unchecked(EX_HASH[frame] = statHash);
     exDepth++;
 }
 
@@ -2180,7 +2298,7 @@ export function exactStep(chunk: i32): i32 {
 
         if (n == 0) {
             // terminal: its value is the remaining count
-            const value = boardRemaining(bd);
+            const value = <i32>unchecked(EX_REMAINING[frame]);
             if (value < exBest) {
                 exBest = value;
                 exBestLen = frame;
@@ -2218,7 +2336,7 @@ export function exactStep(chunk: i32): i32 {
         if (exDepth >= EXACT_STACK) continue; // cannot happen: depth <= 72
         const child = pu8(EX_BOARDS) + <usize>(exDepth * CELLS);
         memory.copy(child, bd, CELLS);
-        applyMove(child, <i32>move);
+        applyExactChild(frame, child, <i32>move);
         unchecked(EX_MOVE[frame] = move);
         exNodes++;
         spent++;
@@ -2226,7 +2344,6 @@ export function exactStep(chunk: i32): i32 {
         exactPositions++;
 
         // bound: this subtree cannot beat the best known final
-        scanExactStats(child);
         if (statRemaining <= PERMANENT_EXACT_REMAINING &&
             <i32>unchecked(EX_REMAINING[frame]) > PERMANENT_EXACT_REMAINING) {
             statLower = permanentLower(child);
@@ -2872,7 +2989,6 @@ function thresholdCapture(score: i32): void {
 // Returns -1 when a frame was pushed, 0 for a certified dead state and 1
 // after recording a threshold witness.
 function thresholdPush(bd: usize, inheritedLower: i32, parentRemaining: i32): i32 {
-    scanExactStats(bd);
     if (parentRemaining < 0) {
         strengthenExactStats(bd);
     } else if (statRemaining <= PERMANENT_EXACT_REMAINING &&
@@ -2911,9 +3027,12 @@ function thresholdPush(bd: usize, inheritedLower: i32, parentRemaining: i32): i3
     }
     memory.copy(pu8(EX_REPS) + <usize>(frame * MAX_ROOTS), pu8(REPS), n);
     unchecked(EX_COUNT[frame] = n);
-    unchecked(EX_CURSOR[frame] = 0);
+    // An exact policy move can restrict a frame to one choice.
+    const ordered = forcedMove < 0 && frame > 0 && unchecked(EX_COUNT[frame - 1]) > 1;
+    unchecked(EX_CURSOR[frame] = ordered ? firstUncovered(frame, n) : 0);
     unchecked(EX_HASH[frame] = hash);
     unchecked(EX_LOWER[frame] = <u8>statLower);
+    unchecked(EX_COUNTS[frame] = statCounts);
     unchecked(EX_REMAINING[frame] = <u8>statRemaining);
     tsDepth++;
     return -1;
@@ -2972,6 +3091,7 @@ function thresholdStart(root: i32, prefixLen: i32, target: i32, budget: i32): i3
         inheritedLower = <i32>unchecked(ROOT_LOWER[root]);
         parentRemaining = rootRemaining;
     }
+    scanExactStats(start);
     const immediate = thresholdPush(start, inheritedLower, parentRemaining);
     if (immediate == 1) {
         tsActive = false;
@@ -3045,7 +3165,7 @@ export function thresholdStep(chunk: i32): i32 {
         memory.copy(child, pu8(EX_BOARDS) + <usize>(frame * CELLS), CELLS);
         const move = unchecked(EX_REPS[frame * MAX_ROOTS + cursor]);
         unchecked(EX_MOVE[frame] = move);
-        applyMove(child, <i32>move);
+        applyExactChild(frame, child, <i32>move);
         tsNodes++;
         spent++;
         nodesExpanded++;
@@ -3119,7 +3239,6 @@ export function thresholdMerge(): i32 {
 // an already resolved sibling. Returns -1 when pushed, an exact value on a
 // memo hit/terminal, or CELLS+1 for a safely skipped sibling.
 function vsPush(bd: usize, cutoff: i32, inheritedLower: i32, parentRemaining: i32): i32 {
-    scanExactStats(bd);
     if (statRemaining <= PERMANENT_EXACT_REMAINING &&
         parentRemaining > PERMANENT_EXACT_REMAINING) {
         statLower = permanentLower(bd);
@@ -3176,11 +3295,14 @@ function vsPush(bd: usize, cutoff: i32, inheritedLower: i32, parentRemaining: i3
         unchecked(EX_CHILD_LOWER[frame * MAX_ROOTS + g] = <u8>lower);
     }
     unchecked(EX_COUNT[frame] = n);
-    unchecked(EX_CURSOR[frame] = 0);
-    unchecked(EX_MIN[frame] = NO_SCORE);
+    unchecked(EX_CURSOR[frame] = firstUncovered(frame, n));
+    // Pass down the best score of any ancestor. A frame that never
+    // improves this cutoff proves only a lower bound (see vsStep).
+    unchecked(EX_MIN[frame] = cutoff);
     unchecked(EX_BEST_MOVE[frame] = 255);
     unchecked(EX_HASH[frame] = hash);
     unchecked(EX_LOWER[frame] = <u8>statLower);
+    unchecked(EX_COUNTS[frame] = statCounts);
     unchecked(EX_REMAINING[frame] = <u8>statRemaining);
     vsDepth++;
     return -1;
@@ -3215,6 +3337,7 @@ export function vsBegin(k: i32, budget: i32): i32 {
     memory.copy(pu8(PLAYOUT_BOARD), pu8(ROOT_BOARD), CELLS);
     applyMove(pu8(PLAYOUT_BOARD), <i32>unchecked(ROOT_REP[k]));
 
+    scanExactStats(pu8(PLAYOUT_BOARD));
     const immediate = vsPush(pu8(PLAYOUT_BOARD), NO_SCORE,
         <i32>unchecked(ROOT_LOWER[k]), 0);
     vsActive = immediate < 0;
@@ -3260,7 +3383,7 @@ export function vsStep(chunk: i32): i32 {
             memory.copy(child, pu8(EX_BOARDS) + <usize>(frame * CELLS), CELLS);
             const move = unchecked(EX_REPS[frame * MAX_ROOTS + cursor]);
             unchecked(EX_MOVE[frame] = move);
-            applyMove(child, <i32>move);
+            applyExactChild(frame, child, <i32>move);
             vsNodes++;
             spent++;
             nodesExpanded++;
@@ -3273,10 +3396,14 @@ export function vsStep(chunk: i32): i32 {
                 unchecked(EX_BEST_MOVE[frame] = unchecked(EX_REPS[frame * MAX_ROOTS + cursor]));
             }
         } else {
-            // frame fully enumerated — memoize and merge into the parent
+            // No improving move means the inherited cutoff is a lower
+            // bound only. Never publish it as an exact value or policy.
             const value = unchecked(EX_MIN[frame]);
-            vttStore(unchecked(EX_HASH[frame]), value, <i32>unchecked(EX_BEST_MOVE[frame]),
-                <i32>unchecked(EX_REMAINING[frame]));
+            const best = <i32>unchecked(EX_BEST_MOVE[frame]);
+            const hash = unchecked(EX_HASH[frame]);
+            const remaining = <i32>unchecked(EX_REMAINING[frame]);
+            if (best == 255) thresholdStoreCertificate(hash, value - 1, remaining);
+            else vttStore(hash, value, best, remaining);
             vsDepth--;
 
             if (vsDepth == 0) {
@@ -3376,6 +3503,7 @@ const CS_REPS = new StaticArray<u8>(CS_FRAMES * MAX_ROOTS);
 const CS_COUNT = new StaticArray<i32>(CS_FRAMES);
 const CS_CURSOR = new StaticArray<i32>(CS_FRAMES);
 const CS_MOVE = new StaticArray<u8>(CS_FRAMES);
+const CS_COUNTS = new StaticArray<u64>(CS_FRAMES);
 const CS_HASH = new StaticArray<u64>(CS_FRAMES);
 const CS_REMAINING = new StaticArray<u8>(CS_FRAMES);
 const CS_RANK = new StaticArray<u8>(CS_SLOTS * (CELLS + 1)); // label -> guide move index, 255 = none
@@ -3403,8 +3531,10 @@ export const CS_SCOPE_SET: i32 = -2;       // the roots flagged in IO[0..rootCou
 // default is by class (a move that removes a whole color, then the other
 // colors, then the dominant color) with larger groups first.
 export const CS_MODE_NO_TABU: i32 = 2;     // do not defer the dominant color
+export const CS_MODE_COMMUTE: i32 = 4;     // skip covered continuations in scan order
 export const CS_MODE_RANDOM: i32 = 8;      // seeded pseudo-random order inside a class
 export const CS_MODE_SCAN: i32 = 16;       // board scan order, as the threshold solver
+export const CS_MODE_CONTACT: i32 = 32;    // prefer moves creating new contacts
 
 // state of the slot being stepped (loaded by csEnter)
 let csBase: i32 = 0;      // first frame of the slot
@@ -3467,6 +3597,40 @@ function csRecordTerminal(depth: i32, value: i32): void {
     }
 }
 
+// Estimate the change in contacts between surviving cells as a group
+// falls out. Count new vertical joins and the net horizontal change.
+// Treat adjacent columns as stationary, even if they also drop. This
+// is only a move-order hint and never participates in a proof bound.
+function contactPriority(bd: usize, g: i32): i32 {
+    let i = <i32>unchecked(REP_OFFSETS[g]);
+    const end = i + <i32>unchecked(REP_SIZES[g]);
+    let gain = 0, height = 0;
+    while (i < end) {
+        const first = <i32>unchecked(ENUM_CELLS[i]);
+        const col = first / SIZE;
+        let dst = first;
+        let prev = first % SIZE ? cellAt(bd, first - 1) : 0;
+        let src = first;
+        for (; src < (col + 1) * SIZE; src++) {
+            if (i < end && <i32>unchecked(ENUM_CELLS[i]) == src) { i++; continue; }
+            const c = cellAt(bd, src);
+            if (!c) break;
+            if (prev == c && cellAt(bd, src - 1) != c) gain++;
+            if (col > 0) {
+                gain += <i32>(cellAt(bd, dst - SIZE) == c) - <i32>(cellAt(bd, src - SIZE) == c);
+            }
+            if (col < SIZE - 1) {
+                gain += <i32>(cellAt(bd, dst + SIZE) == c) - <i32>(cellAt(bd, src + SIZE) == c);
+            }
+            prev = c;
+            dst++;
+        }
+        if (height == 0) height = src - col * SIZE;
+    }
+    // A small preference for short columns helps close gaps.
+    return 32 * gain - 4 * height;
+}
+
 // Examines the board already written to depth `depth` of the current slot.
 // Returns -1 when the frame was pushed, 0 for a state proved above the
 // target and 1 for a witness. At depth 0 (the analysis board) `rootSet` is
@@ -3479,7 +3643,6 @@ function csPush(depth: i32, rootSet: i32): i32 {
     // A frame that covers every legal move stands for its board. A partial
     // root set does not: no table probe, no certificate.
     const complete = rootSet < 0 || csWhole;
-    scanExactStats(bd);
     if (complete && statSingletonLower > csTarget) return 0;
     const hash = statHash;
     const remaining = statRemaining;
@@ -3514,8 +3677,14 @@ function csPush(depth: i32, rootSet: i32): i32 {
     if (csMode & CS_MODE_NO_TABU) dominant = 0;
     const noise: u64 = hash ^ (<u64>(csMode >>> 8) * 0x9E3779B97F4A7C15);
 
+    // Only a complete, unmodified scan covers every earlier sibling.
+    // The first click of a restricted set has no such guarantee.
+    const ordered = csMode == (CS_MODE_SCAN | CS_MODE_COMMUTE) && !csGuided;
+    const previous = ordered && (depth > 1 || (depth == 1 && csWhole))
+        ? <i32>unchecked(CS_MOVE[frame - 1]) : 0;
     let m = 0;
     for (let g = 0; g < n; g++) {
+        if (previous >= 2 * SIZE && commutesLeft(g, previous)) continue;
         // On the analysis board the enumeration index is the root index.
         if (rootSet >= 0 && unchecked(CS_ROOTSET[rootSet + g]) == 0) continue;
         const rep = <i32>unchecked(REPS[g]);
@@ -3525,7 +3694,7 @@ function csPush(depth: i32, rootSet: i32): i32 {
         // The child would hold one more singleton color than its parent.
         if (after == 1 && singletons + 1 > csTarget) continue;
         let key: u32 = 0; // a value-table policy move goes first
-        if (rep != forced) {
+        if (rep != forced || ordered) {
             let rank: u32 = 255;
             if (csGuided) {
                 const off = <i32>unchecked(REP_OFFSETS[g]);
@@ -3548,7 +3717,10 @@ function csPush(depth: i32, rootSet: i32): i32 {
                     order = 31 - (size > 31 ? 31 : size);
                 }
                 const cls = after == 0 ? 0 : color == dominant ? 2 : 1;
-                secondary = <u32>(cls * 64 + order + 1);
+                if (csMode & CS_MODE_CONTACT) {
+                    order = max(0, min(4094, 2048 + order - contactPriority(bd, g)));
+                }
+                secondary = <u32>(cls * 4096 + order + 1);
             }
             key = (rank << 24) | (secondary << 8) | <u32>g;
         }
@@ -3564,13 +3736,14 @@ function csPush(depth: i32, rootSet: i32): i32 {
         m++;
     }
     if (m == 0) {
-        // every searched child holds too many singleton colors
+        // every searched child is covered or has too many singleton colors
         if (complete) thresholdStoreCertificate(hash, csTarget, remaining);
         return 0;
     }
 
     unchecked(CS_COUNT[frame] = m);
     unchecked(CS_CURSOR[frame] = 0);
+    unchecked(CS_COUNTS[frame] = statCounts);
     unchecked(CS_HASH[frame] = hash);
     unchecked(CS_REMAINING[frame] = <u8>remaining);
     return -1;
@@ -3663,6 +3836,7 @@ export function csBegin(slot: i32, scope: i32, guide: i32, target: i32, mode: i3
             unchecked(ROOT_BOARD[cell]) != 0 ? <u8>(cell + 1) : 0);
     }
     csFoundScore = NO_SCORE;
+    scanExactStats(pu8(CS_BOARDS) + <usize>first);
     const pushed = csPush(0, setBase);
     if (pushed == 0) return csFinishMiss(slot);
     if (pushed == 1) return csFoundScore;
@@ -3702,14 +3876,17 @@ export function csStep(slot: i32, chunk: i32): i32 {
         const move = unchecked(CS_REPS[frame * MAX_ROOTS + cursor]);
         const child = pu8(CS_BOARDS) + <usize>((frame + 1) * CELLS);
         memory.copy(child, pu8(CS_BOARDS) + <usize>(frame * CELLS), CELLS);
+        let size: i32;
         if (csGuided) {
             const childLabels = pu8(CS_LABELS) + <usize>((frame + 1) * CELLS);
             memory.copy(childLabels, pu8(CS_LABELS) + <usize>(frame * CELLS), CELLS);
-            applyMoveLabeled(child, childLabels, <i32>move);
+            size = applyMoveLabeled(child, childLabels, <i32>move);
         } else {
             // cell identities matter only to a guided order
-            applyMove(child, <i32>move);
+            size = applyMove(child, <i32>move);
         }
+        childStats(child, <i32>move, size, unchecked(CS_COUNTS[frame]),
+            <i32>unchecked(CS_REMAINING[frame]), unchecked(CS_HASH[frame]));
         unchecked(CS_MOVE[frame] = move);
         spent++;
         nodesExpanded++;
@@ -3880,7 +4057,7 @@ export function testVttHitMove(): i32 {
 export function testPlayout(seed: u32): i32 {
     memory.copy(pu8(PLAYOUT_BOARD), pu8(IO), CELLS);
     unchecked(PLAYOUT_LINE[0] = 0);
-    const final = playoutRun(seed, true, dominantColor(pu8(PLAYOUT_BOARD)), false, 1);
+    const final = playoutRun(seed, dominantColor(pu8(PLAYOUT_BOARD)), false, 1);
     const len = playoutLastLen > 0 ? playoutLastLen - 1 : 0;
     store<u8>(pu8(IO) + 256, <u8>len);
     memory.copy(pu8(IO) + 257, pu8(PLAYOUT_LINE) + 1, len);
@@ -3892,7 +4069,7 @@ export function testPlayout(seed: u32): i32 {
 export function testPlayoutSoft(seed: u32): i32 {
     memory.copy(pu8(PLAYOUT_BOARD), pu8(IO), CELLS);
     unchecked(PLAYOUT_LINE[0] = 0);
-    const final = playoutRun(seed, true, dominantColor(pu8(PLAYOUT_BOARD)), true, 1);
+    const final = playoutRun(seed, dominantColor(pu8(PLAYOUT_BOARD)), true, 1);
     const len = playoutLastLen > 0 ? playoutLastLen - 1 : 0;
     store<u8>(pu8(IO) + 256, <u8>len);
     memory.copy(pu8(IO) + 257, pu8(PLAYOUT_LINE) + 1, len);

@@ -260,6 +260,29 @@ suite("rule equivalence on random boards", () => {
     }
 });
 
+suite("group masks cross column seams without row wrap", () => {
+    // A solid board, a winding component that leaves and re-enters each
+    // strip, and an isolated last row matching the next column's bottom.
+    const solid = Array.from({ length: SIZE }, () => Array(SIZE).fill(1));
+    const snake = solid.map((col, x) => col.map((_, y) =>
+        y % 2 === 0 || x === (y % 4 === 1 ? SIZE - 1 : 0) ? 1 : 2 + x % 2));
+    const isolated = solid.map((col, x) => col.map((_, y) => 1 + (x + y) % 2));
+    for (const position of [solid, snake, isolated]) {
+        setIOBoard(position);
+        const groups = enumerateGroups(position);
+        const n = eng.testEnumerate();
+        check(n === groups.length, "edge mask group count", { n, expected: groups.length });
+        groups.forEach((g, i) => {
+            check(mem()[IO + 256 + i] === cellOf(g.rep) &&
+                mem()[IO + 512 + i] === g.cells.length, "edge mask group mismatch", { i });
+        });
+        eng.setBoard();
+        for (const row of collectResults().roots) {
+            check(replayLine(position, row.line) === row.best, "greedy seam line", row);
+        }
+    }
+});
+
 // --- 3: beam search achievability --------------------------------------------
 
 suite("beam search: every score replays to its claimed final", () => {
@@ -1236,9 +1259,11 @@ suite("value solver: exact per-move values from one shared enumeration", () => {
         return r;
     };
 
-    for (let iter = 0; iter < 10; iter++) {
-        // small dense boards, brute-force verifiable
-        const cols = 4 + Math.floor(rnd() * 2), rows = 3 + Math.floor(rnd() * 2);
+    for (let iter = 0; iter < 50; iter++) {
+        // Wide, shallow boards force column closures and commuting
+        // moves across both strip boundaries while still tractable.
+        const cols = iter < 10 ? 4 + Math.floor(rnd() * 2) : 9 + Math.floor(rnd() * 4);
+        const rows = iter < 10 ? 3 + Math.floor(rnd() * 2) : 2;
         const position = Array.from({ length: SIZE }, () => Array(SIZE).fill(0));
         for (let i = 0; i < cols; i++) {
             for (let j = 0; j < rows; j++) position[i][j] = 1 + Math.floor(rnd() * 3);
@@ -2298,7 +2323,9 @@ suite("clear seek decisions agree with exhaustive small-board values", () => {
     const SET = eng.CS_SCOPE_SET.value;
     const MODES = [
         0,
+        eng.CS_MODE_SCAN.value | eng.CS_MODE_COMMUTE.value,
         eng.CS_MODE_SCAN.value,
+        eng.CS_MODE_CONTACT.value | eng.CS_MODE_NO_TABU.value | eng.CS_MODE_RANDOM.value | (7 << 8),
         eng.CS_MODE_NO_TABU.value,
         eng.CS_MODE_RANDOM.value | (0x1234 << 8),
         eng.CS_MODE_RANDOM.value | eng.CS_MODE_NO_TABU.value | (0x77 << 8),
@@ -2343,11 +2370,11 @@ suite("clear seek decisions agree with exhaustive small-board values", () => {
 
     const rnd = mulberry32(0xC1EA25EE);
     let samples = 0;
-    for (let sample = 0; sample < 60; sample++) {
+    for (let sample = 0; sample < 100; sample++) {
         const position = Array.from({ length: SIZE }, () => Array(SIZE).fill(0));
-        const columns = 3 + Math.floor(rnd() * 3);
+        const columns = sample < 60 ? 3 + Math.floor(rnd() * 3) : SIZE;
         for (let x = 0; x < columns; x++) {
-            const height = 2 + Math.floor(rnd() * 4);
+            const height = sample < 60 ? 2 + Math.floor(rnd() * 4) : 1 + Math.floor(rnd() * 2);
             for (let y = 0; y < height; y++) position[x][y] = 1 + Math.floor(rnd() * 3);
         }
         const groups = enumerateGroups(position);

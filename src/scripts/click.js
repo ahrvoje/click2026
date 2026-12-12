@@ -18,7 +18,7 @@
 
 import { Game } from "./game.js";
 import { LETTERS } from "./board.js";
-import { EngineUI } from "./engine-ui.js?build=20261113-engine1";
+import { EngineUI } from "./engine-ui.js?build=20261212-engine1";
 import { TreeUI } from "./tree-ui.js";
 
 const examples = [

@@ -153,39 +153,27 @@ try {
     // play the engine's #1 suggestion by clicking its group cell on the canvas
     const target = await page.evaluate(async () => {
         // reach into the module graph via a dynamic import of the same URL
-        const { EngineUI } = await import("/src/scripts/engine-ui.js?build=20261113-engine1");
+        const { EngineUI } = await import("/src/scripts/engine-ui.js?build=20261212-engine1");
         return EngineUI.isOn();
     });
     check(target === true, "EngineUI singleton shared with page modules");
 
-    // read the suggested cell from the worker result through the DOM: use the
-    // canvas click path instead — click the center of the first row's group
-    // via its outline color is complex; simpler: pick any legal group cell by
-    // scanning the canvas is overkill — instead replay through the page's own
-    // game module:
-    const clicked = await page.evaluate(() => {
-        return new Promise((resolve) => {
-            const canvas = document.getElementById("gameCanvas");
-            const rect = canvas.getBoundingClientRect();
-            // click cell (0, 11): canvas x = 25*0+6+11 (inside block), y for row j=11
-            // pick a clickable cell by probing the shown board through a test click
-            // event at successive columns of the bottom row until the move counter changes
-            const before = document.getElementById("moveValue").textContent;
-            let i = 0;
-            const tryClick = () => {
-                if (i >= 12) { resolve(false); return; }
-                const x = rect.left + 5 + 25 * i + 12;
-                const y = rect.top + 5 + 25 * (11 - 0) + 12; // board row j=0 is at the bottom
-                canvas.dispatchEvent(new MouseEvent("mousedown", { clientX: x, clientY: y, bubbles: true }));
-                setTimeout(() => {
-                    if (document.getElementById("moveValue").textContent !== before) resolve(true);
-                    else { i++; tryClick(); }
-                }, 60);
-            };
-            tryClick();
-        });
+    // Click the displayed suggestion through the real pointer path.
+    // The canvas can be scaled, and the bottom row may have no moves.
+    const suggested = await page.evaluate(async () => {
+        const { LETTERS } = await import("/src/scripts/board.js");
+        const [col, row] = document.querySelector("#engineList .engineLoc").textContent;
+        const canvas = document.getElementById("gameCanvas");
+        const rect = canvas.getBoundingClientRect();
+        return {
+            x: rect.left + (17 + 25 * LETTERS.indexOf(col)) * rect.width / canvas.width,
+            y: rect.top + (17 + 25 * (11 - LETTERS.indexOf(row))) * rect.height / canvas.height,
+        };
     });
-    check(clicked, "a move can be played while the engine runs");
+    const beforeMove = await page.$eval("#moveValue", (el) => el.textContent);
+    await page.mouse.click(suggested.x, suggested.y);
+    check(await page.$eval("#moveValue", (el) => el.textContent) !== beforeMove,
+        "a move can be played while the engine runs");
     const sliderAfterMove = await page.$eval("#movesSlider", (slider) => ({
         value: Number(slider.value), max: Number(slider.max),
     }));

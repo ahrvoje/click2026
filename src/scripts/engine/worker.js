@@ -54,14 +54,14 @@
 // These query revisions must match ENGINE_ASSET_VERSION in engine-ui.js.
 // Versioning the complete module graph prevents a cached pre-change helper
 // from making the worker fail during static module linking.
-import { createGpu, dominantColor } from "./gpu.js?build=20261113-engine1";
+import { createGpu, dominantColor } from "./gpu.js?build=20261212-engine1";
 import {
     analysisState, canTransferExactSuffix, caretakerProofCandidates, createSearchProgress,
     exactCandidateOrder, mirrorClickedPrefixTasks, positionProofCandidates, recordSearchPass,
     remainingAfterMove, roundRobinPrefixTasks, settlementReady, shouldGpuCaretake,
     summarizePositionProof,
-} from "./schedule.js?build=20261113-engine1";
-import { laneOwnsRoot, laneSeed } from "./pool.js?build=20261113-engine1";
+} from "./schedule.js?build=20261212-engine1";
+import { laneOwnsRoot, laneSeed } from "./pool.js?build=20261212-engine1";
 
 const workerParams = new URL(self.location.href).searchParams;
 const LANES = Math.max(1, Number.parseInt(workerParams.get("lanes") ?? "1", 10) || 1);
@@ -127,6 +127,9 @@ const POST_INTERVAL_MS = 150;
 // SEEK_PERSISTENT_SLOTS keep their frontier, the others restart with a new
 // seed on a Luby schedule. Slot count, scope codes and mode bits are read
 // from the binary (createClearSeek).
+const CONTACT_TRIAL_BUDGET = 160;   // expansions, enough to repair a short ending
+const CONTACT_EARLY_TRIALS = 512;   // per satellite
+const CONTACT_STALL_TRIALS = 16384; // shared before the virtual-child portfolio
 const SEEK_SLICE = 2048;            // expansions per frontier turn, under 1 ms
 const SEEK_PERSISTENT_SLOTS = 3;
 const SEEK_LUBY_UNIT = 256;
@@ -911,6 +914,35 @@ async function analyze(myJob, isStale) {
         throttleFactor = gpuThrottleFactor;
     }
 
+    // Race short, contact-guided searches. Lanes take disjoint seeds,
+    // then share replayed clears through the usual pool merge. Once the
+    // position is solved, concentrate on individual unresolved rows.
+    let contactTurn = 0;
+    const contactSearch = async (attempts) => {
+        const slot = eng.CS_SLOTS.value - 1; // also used by transplant, never live across a yield
+        const mode = eng.CS_MODE_RANDOM.value | eng.CS_MODE_NO_TABU.value |
+            eng.CS_MODE_CONTACT.value;
+        const end = contactTurn + attempts;
+        while (contactTurn < end && !isStale()) {
+            const cleared = moves.some((move) => move.score === 0);
+            const open = moves.filter((move) => !move.exact && move.lower === 0);
+            if (!open.length) break;
+            for (let i = 0; i < 32 && contactTurn < end; i++) {
+                const turn = contactTurn++;
+                const attempt = turn * LANES + LANE;
+                const scope = cleared ? open[(turn + LANE) % open.length].k : eng.CS_SCOPE_WHOLE.value;
+                const seed = attempt + 1 + SEEK_SEED * 7919;
+                let result = eng.csBegin(slot, scope, -1, 0, (seed << 8) | mode);
+                if (result === -1) result = eng.csStep(slot, CONTACT_TRIAL_BUDGET);
+                if (result >= 0) break;
+            }
+            eng.csCancel(slot);
+            moves = post(false);
+            if (moves.some((move) => move.score === 0)) await seekStage(0, 0);
+            if (!isStale()) await pace();
+        }
+    };
+
     // 3. quick CPU playout round: 32 playouts per root move
     for (let k = 0; k < moves.length; k++) {
         if (isStale()) return;
@@ -967,6 +999,15 @@ async function analyze(myJob, isStale) {
             width >= 512 ? 1 : 0);
         if (isStale()) return;
         if (await finishLaneIfComplete(moves)) return;
+
+        // Keep the quick playout and narrow beam paths available on
+        // every lane. Once a zero lands or the first two beams miss,
+        // satellites try independent orders while the primary widens.
+        if (LANE > 0 && contactTurn === 0 && eng.getRemaining() > EXACT_TRY_REMAINING &&
+            (width >= 32 || moves.some((move) => move.score === 0))) {
+            await contactSearch(CONTACT_EARLY_TRIALS);
+            if (isStale()) return;
+        }
 
         // Every normal beam shares the tuned fragmentation heuristic. Near
         // the end, add a bounded orthogonal member before the widest default
@@ -1037,8 +1078,14 @@ async function analyze(myJob, isStale) {
     // receive the bounded virtual allocation before continuous search.
     if (moves.some((move) => !move.exact &&
         childRemaining(move) > EXACT_TRY_REMAINING)) {
-        moves = await runVirtualChildPortfolio(moves, isStale, post, postIfDue);
+        // Try fresh move orders before committing to the far more
+        // expensive virtual-child portfolio on a stalled opening.
+        await contactSearch(Math.ceil(CONTACT_STALL_TRIALS / LANES));
         if (isStale()) return;
+        if (moves.some((move) => !move.exact && childRemaining(move) > EXACT_TRY_REMAINING)) {
+            moves = await runVirtualChildPortfolio(moves, isStale, post, postIfDue);
+            if (isStale()) return;
+        }
     }
     virtualChildAuditComplete = true;
     moves = post(false);
@@ -2005,7 +2052,11 @@ function createClearSeek(isStale, postIfDue) {
         // csBegin reads a root set from IO, which every other call reuses.
         if (portfolio.root === SEEK_SCOPE_SET) mem().set(portfolio.flags, IO);
         if (slot === 0) {
-            return eng.csBegin(0, portfolio.root, -1, portfolio.proofTarget, SEEK_MODE_SCAN);
+            // On wide boards the scan is a witness hunter too. Preserve
+            // its original schedule relative to the other random starts.
+            const mode = eng.getRemaining() <= EXACT_TRY_REMAINING
+                ? SEEK_MODE_SCAN | eng.CS_MODE_COMMUTE.value : SEEK_MODE_SCAN;
+            return eng.csBegin(0, portfolio.root, -1, portfolio.proofTarget, mode);
         }
         const guides = portfolio.guides;
         const guide = guided && guides.length > 0
@@ -2549,7 +2600,7 @@ async function main() {
     for (const name of [`${stem}.wasm`, `${stem}-scalar.wasm`]) {
         try {
             const wasmURL = new URL(`./${name}`, import.meta.url);
-            wasmURL.searchParams.set("build", "20261113-engine1");
+            wasmURL.searchParams.set("build", "20261212-engine1");
             const response = await fetch(wasmURL);
             if (!response.ok) throw new Error(`${name} HTTP ${response.status} ${response.statusText}`);
             const bytes = await response.arrayBuffer();

@@ -425,3 +425,85 @@ the four binaries. Mutation check: six deliberate soundness faults
 (certificate after a partial root set, a miss that raises unsearched rows,
 an over-strict singleton cut, a shifted line copy, an off-by-one table cut,
 shared slot arenas) each fail 46 to 261 checks.
+
+### Extra — group masks, duplicate click orders and contact search (2026-12-12)
+
+**Kept.** Compared the shipped files at `1337ee5` with `20261212-engine1`
+on the i9-13900K in Chrome 158.0.8127.88. All four canonical comparisons
+and both objectives in each parallel sample passed the v2 thresholds.
+The benchmark replayed the lines and checked the frozen root values.
+
+* Three 48-bit edge masks per direction find groups. A 12-bit occupancy
+  mask selects the SIMD gravity shuffle. DFS updates color counts and
+  hashes from the parent. A full-board comparison protects each cached
+  greedy suffix. CPU playouts record the line during the original run.
+* Ordered DFS skips replies separated from the previous click by a whole
+  column when the reverse order is already covered. The value search
+  propagates the ancestor cutoff and stores a lower bound when no move
+  beats it. [Engine sections 5 and 6](ENGINE.md#5-evaluation-function)
+  give the details and proof conditions.
+* Short, independently seeded searches favor moves that create contacts
+  after gravity. The score is a move-order hint only. Satellites run
+  them after narrow beams. All lanes try them on stalled wide boards
+  before the expensive second-move portfolio.
+
+#### Work on one CPU lane, GPU off
+
+Each entry counts millions of CPU positions. Z is the first replayed
+clear. A is proof of every legal first move. The opening row is a sum.
+
+| Board | Baseline Z | New Z | Baseline A | New A |
+|---|---:|---:|---:|---:|
+| 100 openings | 22.66 | 18.87 | 695.83 | 214.94 |
+| 1, move 16 DA | — | — | 40.07 | 31.15 |
+| 2, move 12 KG | 5.71 | 4.90 | 27.79 | 18.64 |
+| 3, move 22 EA | 3.20 | 3.20 | 266.40 | 139.71 |
+| 4, move 21 HB | — | — | 1,067.55 | 146.97 |
+
+Both builds proved all 104 tables. A used less work on all 104. Z used
+less on 100 of the 102 clearable boards and tied on two. The largest
+opening gain was seed 1038, from 356,835,745 to 5,065,554 positions.
+The paired median A ratio on openings was 0.994. A few expensive boards
+account for much of the total reduction. Canonical timings are diagnostic
+only because the runs were separate and other tests overlapped some runs.
+
+#### Parallel latency
+
+Cold boards 1001–1020, three interleaved repetitions per build, 100%
+resources. Each cell gives the median across 20 per-board median times in
+milliseconds. The GPU profile used the RTX 4080.
+
+| Profile | Baseline Z | New Z | Baseline A | New A |
+|---|---:|---:|---:|---:|
+| 4 CPU workers | 15.3 | 9.8 | 297.9 | 112.8 |
+| 16 CPU workers and WebGPU | 17.2 | 15.35 | 181.55 | 82.7 |
+
+A improved on all 20 boards in both profiles. Z improved on 20 with
+four workers and 19 with sixteen. Seed 1004 with WebGPU took 13.5 ms
+instead of 12.6 ms. These measurements cover the combined solver.
+The GPU kernels did not change.
+
+#### Other measurements and rejected variants
+
+* The Node width-512 beam benchmark processed 1.051 and 1.007 million
+  positions/s on the baseline and 2.130 and 2.396 million/s on the new
+  build, in baseline, new, new, baseline order. Node v24.2.0.
+* The hard harness matched all 29 root scores and replayed every line.
+  The two largest cases used 47.22 M and 61.23 M proof nodes, down
+  from 112.13 M and 166.35 M.
+* **Rejected** running contact trials before the quick playouts on
+  every lane. The opening median improved, but 21 of 100 openings
+  exceeded the first-clear work ceiling and 19 exceeded it for A.
+* **Rejected** saving every group's members in every DFS frame to
+  avoid a second flood fill. In adjacent hard-harness runs the two
+  largest proofs took 7.72 and 10.47 seconds with the extra storage
+  versus 7.55 and 10.44 without it.
+
+Recheck the journal comparisons from the repository root. Keep the two
+latency profiles separate.
+
+```text
+node tools/engine.pareto.compare.mjs docs/pareto/runs/canon-1337ee5.jsonl docs/pareto/runs/canon-contacts.jsonl
+node tools/engine.pareto.compare.mjs docs/pareto/runs/prod-4cpu-contacts.jsonl
+node tools/engine.pareto.compare.mjs docs/pareto/runs/prod-16gpu-contacts.jsonl
+```
