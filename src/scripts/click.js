@@ -16,9 +16,9 @@
  *       Sat Jul 11, 2026 - position tree, official-time-only clock
  */
 
-import { Game } from "./game.js";
+import { Game } from "./game.js?build=20261213-timer";
 import { LETTERS } from "./board.js";
-import { EngineUI } from "./engine-ui.js?build=20261212-engine1";
+import { EngineUI } from "./engine-ui.js?build=20261213-timer";
 import { TreeUI } from "./tree-ui.js";
 
 const examples = [
@@ -52,6 +52,7 @@ let canvas = null;
 let ctx = null;
 let updateTimerInterval = null;
 let autoPlayTimerInterval = null;
+let exampleTimeout = null;
 let autoPlayGameStartTime = null;
 let autoPlaySystemStartTime = null;
 let lastClickTime = null;
@@ -226,6 +227,7 @@ function endTimedPlay() {
 }
 
 function prepareInterface() {
+    clearTimeout(exampleTimeout);
     clearInterval(updateTimerInterval);
     clearInterval(autoPlayTimerInterval);
     drawAllFields();
@@ -253,7 +255,11 @@ function getMousePos(event) {
 }
 
 function playField(field) {
+    const starting = game.getStatus() === Game.Status.Ready;
     if (game.playMove(field)) {
+        if (starting && game.getStatus() === Game.Status.Play) {
+            updateTimerInterval = setInterval(updateTimer, TIMER_INTERVAL_MS);
+        }
         drawAllFields();
         updateScore();
         updateMove();
@@ -285,7 +291,6 @@ function playEngineMove(field) {
     if (game.getStatus() === Game.Status.Ready) {
         // materialize the shown start position at move 0 and play untimed from there
         game.rewindToMove(0);
-        game.setStatus(Game.Status.Over);
         updateScore();
         updateMove();
     }
@@ -378,28 +383,14 @@ export function onCanvasClick(event) {
     // a second finger on the board is not a move
     if (event.isPrimary === false) return;
 
-    let firstClick = false;
-
     // clicking the board during replay takes over — pause it and play from here
     if (game.getStatus() === Game.Status.AutoPlay) {
         stopAutoPlay();
     }
 
-    if (game.getStatus() === Game.Status.Ready) {
-        game.startGame();
-        lastClickTime = game.getStartTime();
-
-        updateTimerInterval = setInterval(updateTimer, TIMER_INTERVAL_MS);
-        updateScore();
-        updateMove(); // starting manual play resets the recording, so refresh the counter
-        onShownPositionChanged();
-
-        firstClick = true;
-    }
-
     // timed play (Play) and untimed variant play (Over) both happen on the board
     const currentTime = Date.now();
-    if (firstClick || currentTime - lastClickTime > MIN_DOUBLE_CLICK_MS) {
+    if (game.getStatus() === Game.Status.Ready || currentTime - lastClickTime > MIN_DOUBLE_CLICK_MS) {
         processClick(event);
     }
     lastClickTime = currentTime;
@@ -416,7 +407,7 @@ export function replayStartPosition() {
     prepareInterface();
 }
 
-export function stopAutoPlay() {
+function stopAutoPlay() {
     el("autoPauseButton").hidden = true;
     el("autoPlayButton").hidden = false;
     clearInterval(autoPlayTimerInterval);
@@ -457,7 +448,6 @@ const canRewind = () => game.getStatus() === Game.Status.Over || game.getStatus(
 function ensureNavigable() {
     if (game.getStatus() === Game.Status.Ready && game.getMoves().length > 0) {
         game.rewindToMove(0);
-        game.setStatus(Game.Status.Over);
     }
     return canRewind();
 }
@@ -506,6 +496,10 @@ export function promptGameLink() {
 export function loadExample(exampleIndex) {
     if (exampleIndex >= 0 && exampleIndex < examples.length) {
         gameFromString(examples[exampleIndex]);
+        exampleTimeout = setTimeout(() => {
+            stopAutoPlay();
+            autoPlay();
+        }, 1000);
     }
 }
 

@@ -12,6 +12,30 @@ import { layoutTree } from "../src/scripts/tree-ui.js";
 // Solid, differently colored columns provide several independent legal root
 // moves and deterministic continuations after any one column collapses away.
 const position = Array.from({ length: 12 }, (_, x) => Array(12).fill(x % 5 + 1));
+
+// Only a legal first move can start the clock or replace a recording.
+const opening = position.map((column) => [...column]);
+opening[0][0] = 3; // isolated from both neighbors
+const timed = new Game("?" + Serializer.serializeGame(4, opening, [], []));
+assert.equal(timed.playMove([0, 0]), false);
+assert.equal(timed.getStatus(), Game.Status.Ready);
+assert.equal(timed.getStartTime(), 0);
+assert.equal(timed.playMove([1, 0]), true);
+assert.equal(timed.getStatus(), Game.Status.Play);
+assert.ok(timed.getStartTime() > 0);
+assert.equal(timed.getScore(), 132);
+assert.deepEqual(timed.getTimes(), [0]);
+timed.replay();
+const recording = timed.getRoot();
+assert.equal(timed.playMove([-1, 0]), false);
+assert.equal(timed.getStatus(), Game.Status.Ready);
+assert.equal(timed.getRoot(), recording);
+assert.deepEqual(timed.getTimes(), [0]);
+assert.equal(timed.playMove([2, 0]), true);
+assert.notEqual(timed.getRoot(), recording);
+assert.deepEqual(timed.getMoves(), [[2, 0]]);
+assert.deepEqual(timed.getTimes(), [0]);
+
 const leaf = (move) => ({ move, score: null, children: [] });
 const tree = {
     move: null,
@@ -124,5 +148,9 @@ const monoGame = new Game("?" + Serializer.serializeGameTree(monoPosition,
     { move: null, score: null, children: [leaf([0, 0])] }, []));
 assert.equal(monoGame.getRoot().over, false, "the start position has a legal move");
 assert.equal(monoGame.getRoot().children[0].over, true, "clearing the board ends the game");
+monoGame.replay();
+assert.equal(monoGame.playMove([0, 0]), true);
+assert.equal(monoGame.getStatus(), Game.Status.Over, "a one-move game ends immediately");
+assert.deepEqual(monoGame.getTimes(), [0]);
 
 console.log("Tree replay model tests passed.");

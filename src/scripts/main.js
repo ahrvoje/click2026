@@ -9,9 +9,9 @@
  *       Sat Jul 11, 2026 - modernized to ES module, zero dependencies
  */
 
-import * as Click from "./click.js?build=20261212-engine1";
+import * as Click from "./click.js?build=20261213-timer";
 import { createTests } from "./tests.js";
-import { Settings } from "./settings.js?build=20261212-engine1";
+import { Settings } from "./settings.js?build=20261213-timer";
 
 // module scripts are deferred, so the DOM is complete at this point
 const el = (id) => document.getElementById(id);
@@ -33,13 +33,7 @@ el("movesSlider").addEventListener("input", (event) =>
     Click.showMoveFromSlider(Number(event.currentTarget.value)));
 
 for (const exampleIndex of [0, 1, 2]) {
-    el(`example${exampleIndex}`).addEventListener("click", () => {
-        Click.loadExample(exampleIndex);
-        setTimeout(() => {
-            Click.stopAutoPlay();
-            Click.autoPlay();
-        }, 1000);
-    });
+    el(`example${exampleIndex}`).addEventListener("click", () => Click.loadExample(exampleIndex));
 }
 
 el("runTests").addEventListener("click", () => createTests().run());

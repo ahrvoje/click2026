@@ -100,7 +100,7 @@ try {
             if (i >= 12) { resolve(false); return; }
             const x = rect.left + 5 + 25 * i + 12;
             const y = rect.top + 5 + 25 * (11 - j) + 12;
-            canvas.dispatchEvent(new MouseEvent("mousedown", { clientX: x, clientY: y, bubbles: true }));
+            canvas.dispatchEvent(new PointerEvent("pointerdown", { clientX: x, clientY: y, isPrimary: true, bubbles: true }));
             setTimeout(() => {
                 if (document.getElementById("moveValue").textContent !== before) resolve(true);
                 else { i++; tryClick(); }
@@ -123,9 +123,10 @@ try {
         const canvas = document.getElementById("gameCanvas");
         const rect = canvas.getBoundingClientRect();
         const before = document.getElementById("moveValue").textContent;
-        canvas.dispatchEvent(new MouseEvent("mousedown", {
+        canvas.dispatchEvent(new PointerEvent("pointerdown", {
             clientX: rect.left + 5 + 25 * column + 12,
             clientY: rect.top + 5 + 25 * (11 - row) + 12,
+            isPrimary: true,
             bubbles: true,
         }));
         setTimeout(() => resolve(document.getElementById("moveValue").textContent !== before), 40);
@@ -138,11 +139,22 @@ try {
     check(await page.$eval("#engineButton", (button) => button.classList.contains("active")) &&
         !await page.$eval("#engineSection", (section) => section.hidden),
         "engine analysis is on by default");
+    check(!await playCell([0, 0]) && await timeValue() === "0",
+        "clicking the empty canvas before New Game leaves the clock stopped");
+    await page.$eval("#example0", (button) => button.click());
     await page.click("#startButton");
+    await sleep(1100); // let the previous example's autoplay deadline pass
 
     check(await treeNodeCount() === 1, "fresh game shows the root node only");
+    const board = await page.$eval("#gameCanvas", (e) => e.getBoundingClientRect().toJSON());
+    await page.mouse.click(board.left + 2, board.top + 2);
+    await sleep(100);
+    check(await moveValue() === "0 / 0" && await timeValue() === "0",
+        "clicking the board margin leaves the clock stopped");
 
     check(await playAnyMove(), "first board click plays a move");
+    check(await moveValue() === "1 / 1" && Number(await timeValue()) > 0,
+        "the first legal move starts the clock even after replacing a pending example");
     check(await playAnyMove(), "second board click plays a move");
     check(await moveValue() === "2 / 2", "move counter follows timed play", { move: await moveValue() });
 
@@ -235,6 +247,10 @@ try {
     await sleep(50);
     check(await moveValue() === "0 / 3" && await timeValue() === "0",
         "Replay returns to the selected route's start", { move: await moveValue(), time: await timeValue() });
+    await page.mouse.click(board.left + 2, board.top + 2);
+    await sleep(100);
+    check(await moveValue() === "0 / 3" && await timeValue() === "0",
+        "a missed click after Replay keeps the recording and the stopped clock");
     await page.click("#autoPlayButton");
     await sleep(1300);
     check((await focusedTreeNode())?.transform === variantLeafTransform &&
@@ -474,6 +490,9 @@ try {
         await page.$$eval("#treeScroll .treeOverMark", (els) => els.length) === 1,
         "finished game shows the game-over bar on its last node",
         { overMarks: await page.$$eval("#treeScroll .treeOverMark", (els) => els.length) });
+    await page.click("#replayButton");
+    check(await playCell([0, 0]) && await timeValue() === "0" && await moveValue() === "1 / 1",
+        "a first move that clears the board leaves the clock stopped at zero");
 
     //
     // F — fixed panel width: the flow layout wraps, the panel never grows
@@ -500,6 +519,8 @@ try {
     const baselinePanel = await panelGeometry();
     check(baselinePanel.width >= 317 && baselinePanel.width <= 320,
         "tree panel has its fixed baseline width", baselinePanel);
+    check(!await playCell([0, 0]) && await timeValue() === "0",
+        "an isolated tile cannot start the game or clock");
 
     for (let k = 0; k < rootMoves.length; k++) {
         if (k > 0) {

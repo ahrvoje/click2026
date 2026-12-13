@@ -251,7 +251,7 @@ export class Game {
         return true;
     }
 
-    startGame() {
+    #startGame() {
         this.#currentPosition = clonePosition(this.#startPosition);
         // manual play starts a fresh recording — the old position tree is discarded here
         this.#root = makeNode(null, null, null);
@@ -265,7 +265,7 @@ export class Game {
     }
 
     // returns to the start position KEEPING the position tree and times, so the game
-    // can still be navigated or autoplayed; only a manual board click discards them
+    // can still be navigated or autoplayed; only a legal manual move discards them
     replay() {
         this.#currentPosition = [];
         this.#focus = this.#root;
@@ -339,11 +339,16 @@ export class Game {
     }
 
     playMove(field) {
-        const group = extractGroup(this.#currentPosition, field);
+        const starting = this.#status === Game.Status.Ready;
+        const group = extractGroup(starting ? this.#startPosition : this.#currentPosition, field);
 
         // only groups of two or more fields can be clicked away
         if (group.length < 2) {
             return false;
+        }
+
+        if (starting) {
+            this.#startGame();
         }
 
         // same-group clicks are the same move, identified by the canonical block
@@ -394,6 +399,10 @@ export class Game {
 
         this.#focus = moveIndex === 0 ? this.#root : line[moveIndex - 1];
         this.#recomputePosition();
+        // Navigating a recording leaves Ready, so subsequent moves are untimed.
+        if (this.#status === Game.Status.Ready) {
+            this.#status = Game.Status.Over;
+        }
         return true;
     }
 
