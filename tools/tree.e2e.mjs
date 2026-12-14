@@ -141,6 +141,17 @@ try {
         "engine analysis is on by default");
     check(!await playCell([0, 0]) && await timeValue() === "0",
         "clicking the empty canvas before New Game leaves the clock stopped");
+    const doubleClick = async (selector) => {
+        await page.click(selector, { count: 2 });
+        check(await page.evaluate(() => getSelection().isCollapsed),
+            `double-clicking ${selector} leaves no selection`);
+    };
+    await doubleClick("#gameCanvas");
+    await doubleClick("#scoreValue");
+    const dismissContact = (dialog) => dialog.dismiss();
+    page.on("dialog", dismissContact);
+    await doubleClick("#mail");
+    page.off("dialog", dismissContact);
     await page.$eval("#example0", (button) => button.click());
     await page.click("#startButton");
     await sleep(1100); // let the previous example's autoplay deadline pass

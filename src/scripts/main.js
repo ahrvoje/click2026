@@ -19,6 +19,11 @@ const el = (id) => document.getElementById(id);
 // the game area stays hidden unless scripts actually run
 el("game").style.display = "flex";
 
+// Selection starts on the second mousedown, before dblclick fires.
+document.addEventListener("mousedown", (event) => {
+    if (event.button === 0 && event.detail > 1) event.preventDefault();
+});
+
 el("startButton").addEventListener("click", Click.startNewGame);
 el("backwardButton").addEventListener("click", Click.rewindBackward);
 el("autoPlayButton").addEventListener("click", Click.autoPlay);
